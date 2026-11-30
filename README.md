@@ -1,44 +1,47 @@
 # AI Sharia Crypto Analyst
 
-Telegram bot for educational technical analysis of spot-market crypto pairs.
+Telegram bot for educational analysis of spot-market crypto pairs.
 
-## Important boundaries
-- The bot is analysis-only. It never places trades, holds funds, or requests exchange API keys.
-- It analyzes only symbols explicitly entered in `sharia_whitelist.json` after a human review.
-- An allowlist entry records who reviewed the asset, the review date, and the source. The bot does not issue fatwas or independently certify Sharia compliance.
-- Technical indicators are informational, not financial advice or a guarantee of outcomes.
+## Safety and scope
+- The bot never places trades, holds funds, requests exchange API keys, or sets a personal investment amount.
+- It analyzes only pairs in \`sharia_whitelist.json\` with human-entered reviewer, date, and source.
+- It does not issue fatwas or independently certify Sharia compliance.
+- Market labels are observations, not buy/sell signals or personalized recommendations.
+- Indicators and estimated support/resistance can be wrong; no outcome is guaranteed.
 
 ## Commands
-- `/start` — welcome message
-- `/help` — command guide
-- `/list` — list manually allowlisted symbols
-- `/check BTCUSDT` — analyze an allowlisted spot pair
-- `/scan` — analyze all allowlisted pairs
+- \`/start\`, \`/help\` — welcome and help
+- \`/list\` — manually reviewed allowlist
+- \`/check BTCUSDT\` — 4h and 1d educational analysis
+- \`/scan\` — analyze up to 10 reviewed pairs
+- \`/learn\` — RSI, MACD, EMA, limit orders, and risk glossary
+- \`/subscribe\` — status-change alerts and daily report at 08:00 Tashkent time
+- \`/unsubscribe\` — stop notifications
 
-## Add an asset
-Edit `sharia_whitelist.json` and add an entry such as:
+## Analysis
+Reports include trend, EMA20/EMA50, RSI14, MACD, estimated support/resistance, relative volume, and neutral labels: \`Kuzatish\`, \`Shartlar shakllanmoqda (faqat kuzatuv)\`, \`Ehtiyotkor kuzatish\`, \`Noaniq\`.
 
-```json
+The bot does not calculate a personal entry price, stop loss, take profit, position size, or investment amount. It explains limit orders but does not recommend a limit price.
+
+## Add a reviewed asset
+Only add an asset after an independent, reliable Sharia screening review. Record reviewer, date, and exact source. The example below is a schema only, not an approved coin:
+
+\`\`\`json
 {
   "assets": [
     {
-      "symbol": "BTCUSDT",
+      "symbol": "EXAMPLEUSDT",
       "reviewed": true,
       "reviewer": "Human reviewer",
-      "review_date": "2026-11-30",
-      "source": "Record the Sharia screening source and its URL/title"
+      "review_date": "YYYY-MM-DD",
+      "source": "Title and URL of screening source"
     }
   ]
 }
-```
+\`\`\`
 
-Only add an asset after checking a reliable Sharia screening source yourself. Keep the review date and source current. This is a record of a human review, not a ruling by this bot.
+## Notifications
+Subscribers are stored in \`subscribers.json\` on the service filesystem. On free/ephemeral hosting this local file may be lost after restart or redeploy; persistent storage is needed for durable subscriptions.
 
-## Run locally
-1. Install Python 3.11 or newer.
-2. Run `pip install -r requirements.txt`.
-3. Set the `BOT_TOKEN` environment variable using the token from BotFather.
-4. Run `python app.py`.
-
-## Deploy on Render
-Create a Background Worker from this repository. Render can use `render.yaml`; add `BOT_TOKEN` as a secret environment variable. The free availability and sleep behavior of Render plans can change, so check the current plan details in your dashboard.
+## Deploy
+Set \`BOT_TOKEN\` as a secret environment variable in Render. Never put the token in source code, logs, or chat. The service uses polling and a lightweight HTTP health endpoint.
