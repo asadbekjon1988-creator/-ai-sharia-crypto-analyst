@@ -1,4 +1,4 @@
-from datetime import time
+from datetime import datetime, time, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -53,41 +53,52 @@ def load_subscribers():
 def save_subscribers(ids):
     SUBSCRIBERS_FILE.write_text(json.dumps({"chat_ids": sorted(ids)}, indent=2), encoding="utf-8")
 
-def get_klines(symbol, interval, limit=120):
-    """CoinGecko tarixiy narx ma'lumotlari; 4h uchun 30 kunlik soatlik nuqtalar."""
-    coin_id = COIN_IDS.get(symbol.upper())
-    if not coin_id:
-        raise ValueError("Bu aktiv CoinGecko xaritasida topilmadi")
-    api_key = os.getenv("COINGECKO_API_KEY")
+def _coingecko_headers():
+    api_key = os.getenv('COINGECKO_API_KEY')
     if not api_key:
-        raise RuntimeError("COINGECKO_API_KEY Render Environment'da topilmadi")
-    days = "30" if interval == "4h" else "365"
-    response = requests.get(
-        f"{COINGECKO_BASE}/coins/{coin_id}/market_chart",
-        params={"vs_currency": "usd", "days": days},
-        headers={"x-cg-demo-api-key": api_key},
-        timeout=20,
-    )
-    response.raise_for_status()
-    data = response.json()
-    prices = data.get("prices", [])
-    volumes = data.get("total_volumes", [])
-    if not isinstance(prices, list) or len(prices) < 55:
-        raise ValueError("CoinGecko yetarli tarixiy narx ma'lumotini qaytarmadi")
-    volume_by_time = {int(x[0]): float(x[1]) for x in volumes if isinstance(x, list) and len(x) >= 2}
-    rows = []
-    selected = prices[::4] if interval == "4h" else prices
-    for point in selected[-limit:]:
-        if not isinstance(point, list) or len(point) < 2:
-            continue
-        timestamp, price = int(point[0]), float(point[1])
-        volume = volume_by_time.get(timestamp, 0.0)
-        rows.append([timestamp, price, price, price, price, volume])
-    if len(rows) < 55:
-        raise ValueError("Hisoblash uchun tarixiy nuqtalar yetarli emas")
-    logger.info("CoinGecko history fetched for %s (%s)", symbol, interval)
-    return rows
+        raise RuntimeError('COINGECKO_API_KEY Render Environment da topilmadi')
+    return {'x-cg-demo-api-key': api_key}
 
+def get_spot_price(symbol):
+    coin_id = COIN_IDS.get(symbol.upper())
+    if not coin_id: raise ValueError('CoinGecko xaritasida aktiv topilmadi')
+    response = requests.get(f'{COINGECKO_BASE}/simple/price',
+        params={'ids': coin_id, 'vs_currencies': 'usd', 'include_last_updated_at': 'true'},
+        headers=_coingecko_headers(), timeout=20)
+    response.raise_for_status()
+    item = response.json().get(coin_id, {})
+    price, updated = item.get('usd'), item.get('last_updated_at')
+    if not isinstance(price, (int, float)) or not isinstance(updated, (int, float)):
+        raise ValueError('CoinGecko narx yoki yangilanish vaqtini qaytarmadi')
+    age = max(0, int(datetime.now(timezone.utc).timestamp() - updated))
+    return float(price), int(updated), age
+
+def get_klines(symbol, interval, limit=120):
+    coin_id = COIN_IDS.get(symbol.upper())
+    if not coin_id: raise ValueError('CoinGecko xaritasida aktiv topilmadi')
+    if interval == '4h': days, candle_ms = '30', 4 * 60 * 60 * 1000
+    elif interval == '1d': days, candle_ms = '365', 24 * 60 * 60 * 1000
+    else: raise ValueError('Qo‘llab-quvvatlanmaydigan vaqt oralig‘i')
+    response = requests.get(f'{COINGECKO_BASE}/coins/{coin_id}/ohlc',
+        params={'vs_currency': 'usd', 'days': days}, headers=_coingecko_headers(), timeout=20)
+    response.raise_for_status()
+    raw = response.json()
+    if not isinstance(raw, list): raise ValueError('CoinGecko OHLC javobi noto‘g‘ri formatda')
+    now = int(datetime.now(timezone.utc).timestamp() * 1000)
+    candles = []
+    for item in raw:
+        if not isinstance(item, list) or len(item) < 5: continue
+        ts = int(item[0])
+        if ts + candle_ms > now: continue
+        o, h, low, close = map(float, item[1:5])
+        if min(o, h, low, close) <= 0 or h < max(o, close, low) or low > min(o, close, h): continue
+        candles.append([ts, o, h, low, close, None])
+    candles.sort(key=lambda row: row[0])
+    candles = candles[-limit:]
+    if len(candles) < 55:
+        raise ValueError(f'{interval} uchun yopilgan OHLC shamlar yetarli emas: {len(candles)} ta')
+    logger.info('CoinGecko OHLC candles fetched for %s (%s): %s', symbol, interval, len(candles))
+    return candles
 def ema(values, period):
     if len(values) < period: return None
     alpha = 2 / (period + 1)
@@ -135,44 +146,56 @@ def macd(values):
 def fmt(x): return "N/A" if x is None else f"{x:,.6g}"
 
 def analyze_timeframe(symbol, interval, label):
-    rows = get_klines(symbol, interval)[:-1]  # omit newest possibly incomplete sample
-    closes = [float(x[4]) for x in rows]
-    highs, lows = [float(x[2]) for x in rows], [float(x[3]) for x in rows]
-    volumes = [float(x[5]) for x in rows]
-    last, e20, e50, r = closes[-1], ema(closes, 20), ema(closes, 50), rsi(closes)
+    rows = get_klines(symbol, interval)
+    closes = [float(row[4]) for row in rows]
+    highs, lows = [float(row[2]) for row in rows], [float(row[3]) for row in rows]
+    last = closes[-1]
+    e20, e50, r = ema(closes, 20), ema(closes, 50), rsi(closes)
     ml, ms, mh = macd(closes)
     recent_low, recent_high = min(lows[-20:]), max(highs[-20:])
-    avgvol = sum(volumes[-21:-1]) / max(1, len(volumes[-21:-1]))
-    vr = volumes[-1] / avgvol if avgvol else 0
-    if e20 is not None and e50 is not None and last > e20 > e50: trend = "Ko'tarilish yo'nalishi"
-    elif e20 is not None and e50 is not None and last < e20 < e50: trend = "Pasayish yo'nalishi"
-    else: trend = "Aralash / yonlama"
-    if r is None or mh is None: status = "Noaniq"
-    elif last > e20 > e50 and mh > 0 and 45 <= r <= 68: status = "Shartlar shakllanmoqda (faqat kuzatuv)"
-    elif last < e50 or r >= 75 or r <= 25: status = "Ehtiyotkor kuzatish"
-    else: status = "Kuzatish"
-    text = (f"{label} ({interval}):\n• Oxirgi tarixiy narx nuqtasi (USD): {fmt(last)}\n• Trend: {trend}\n"
-            f"• EMA20: {fmt(e20)} | EMA50: {fmt(e50)}\n• RSI14: {fmt(r)}\n"
-            f"• MACD: {fmt(ml)} | Signal: {fmt(ms)} | Histogram: {fmt(mh)}\n"
-            f"• Oxirgi 20 nuqtadagi tarixiy narx oralig‘i (USD): {fmt(recent_low)} – {fmt(recent_high)}\n"
-            f""
-            f"• CoinGecko umumiy hajmi / oldingi 20 nuqta o'rtachasi: {vr:.2f}x\n• Holat: {status}")
-    return {"status": status, "details": text}
-
+    if e20 is not None and e50 is not None and last > e20 > e50: trend = 'Ko‘tarilish yo‘nalishi'
+    elif e20 is not None and e50 is not None and last < e20 < e50: trend = 'Pasayish yo‘nalishi'
+    else: trend = 'Aralash / yonlama'
+    if r is None: status = 'Noaniq'
+    elif last > e20 and mh is not None and mh > 0 and 45 <= r <= 68: status = 'Ijobiy indikatorlar kuzatilmoqda'
+    elif (e50 is not None and last < e50) or r >= 75 or r <= 25: status = 'Ehtiyotkor kuzatish'
+    else: status = 'Kuzatish'
+    candle_time = datetime.fromtimestamp(rows[-1][0] / 1000, tz=timezone.utc).astimezone(TASHKENT)
+    candle_label = candle_time.strftime('%Y-%m-%d %H:%M')
+    details = (
+        f'{label} ({interval}):\n'
+        f'• Oxirgi yopilgan sham vaqti (Toshkent): {candle_label}\n'
+        f'• Sham yopilish narxi (USD): {fmt(last)}\n'
+        f'• Trend: {trend}\n'
+        f'• EMA20: {fmt(e20)} | EMA50: {fmt(e50)}\n'
+        f'• RSI14: {fmt(r)}\n'
+        f'• MACD: {fmt(ml)} | Signal: {fmt(ms)} | Histogram: {fmt(mh)}\n'
+        f'• Oxirgi 20 shamdagi High/Low oralig‘i (USD): {fmt(recent_low)} – {fmt(recent_high)}\n'
+        '• Hajm: CoinGecko OHLC endpointida berilmaydi; hajm tahlili hisoblanmadi.\n'
+        f'• Holat: {status}'
+    )
+    return {'status': status, 'details': details}
 def analyze(symbol):
     symbol = symbol.upper()
     allowed = load_allowlist()
     if symbol not in allowed:
-        return (f"{symbol} ta'limiy kuzatuv ro'yxatida yo'q. Bu ro'yxat shariatga muvofiqlikni tasdiqlamaydi."), None
-    short, medium = analyze_timeframe(symbol, "4h", "Qisqa muddat"), analyze_timeframe(symbol, "1d", "O'rta muddat")
-    rec = allowed[symbol]
-    report = (f"📊 {symbol} — spot bozorining ta'limiy tahlili\n\n{short['details']}\n\n{medium['details']}\n\n"
-              "Ro'yxat: foydalanuvchi kiritgan ta'limiy kuzatuv juftligi; shariatga muvofiqlik mustaqil tasdiqlanmagan.\n\n"
-              "Limit order — narx chegarasi bilan beriladigan buyurtma turi; bajarilishi kafolatlanmaydi. "
-              "Bot individual limit narx yoki pul miqdorini belgilamaydi.\n"
-              "Indikatorlar va darajalar xato bo'lishi mumkin. Bu moliyaviy maslahat, fatvo yoki savdo signali emas.")
-    return report, {"short": short, "medium": medium}
-
+        return (f'{symbol} ta’limiy kuzatuv ro‘yxatida yo‘q. Bu ro‘yxat shariatga muvofiqlikni tasdiqlamaydi.'), None
+    spot, updated, age = get_spot_price(symbol)
+    if age > 15 * 60: raise ValueError(f'CoinGecko joriy narx ma’lumoti eskirgan: {age // 60} daqiqa')
+    updated_text = datetime.fromtimestamp(updated, tz=timezone.utc).astimezone(TASHKENT).strftime('%Y-%m-%d %H:%M:%S')
+    age_text = f'{age // 60} daqiqa {age % 60} soniya'
+    short = analyze_timeframe(symbol, '4h', 'Qisqa muddat')
+    medium = analyze_timeframe(symbol, '1d', 'Kunlik ko‘rinish')
+    report = (
+        f'📊 {symbol} — spot bozorining ta’limiy kuzatuvi\n\n'
+        f'💵 CoinGecko joriy narxi: ${fmt(spot)}\n'
+        f'🕒 Manba yangilangan vaqt (Toshkent): {updated_text}\n'
+        f'⌛ Ma’lumot yoshi: {age_text}\n\n'
+        f'{short["details"]}\n\n{medium["details"]}\n\n'
+        'Ro‘yxat: foydalanuvchi kiritgan ta’limiy kuzatuv juftligi; shariatga muvofiqlik mustaqil tasdiqlanmagan.\n\n'
+        'Indikatorlar va tarixiy zonalar xato bo‘lishi mumkin. Bu moliyaviy maslahat, fatvo yoki shaxsiy savdo ko‘rsatmasi emas.'
+    )
+    return report, {'short': short, 'medium': medium}
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("Assalomu alaykum! AI Sharia Crypto Analyst. Bot spot bozorini ta'limiy tahlil qiladi, savdo bajarmaydi. /help")
 
