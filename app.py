@@ -76,8 +76,11 @@ def get_spot_price(symbol):
 def get_klines(symbol, interval, limit=120):
     coin_id = COIN_IDS.get(symbol.upper())
     if not coin_id: raise ValueError('CoinGecko xaritasida aktiv topilmadi')
-    if interval == '4h': days, candle_ms = '30', 4 * 60 * 60 * 1000
-    elif interval == '1d': days, candle_ms = '365', 24 * 60 * 60 * 1000
+    if interval == '4h':
+        days, candle_ms, max_age_ms = '30', 4 * 60 * 60 * 1000, 8 * 60 * 60 * 1000
+    elif interval == '4d':
+        # CoinGecko Demo OHLC: 31 kundan katta davrlar 4 kunlik sham qaytaradi.
+        days, candle_ms, max_age_ms = '365', 4 * 24 * 60 * 60 * 1000, 5 * 24 * 60 * 60 * 1000
     else: raise ValueError('Qo‘llab-quvvatlanmaydigan vaqt oralig‘i')
     response = requests.get(f'{COINGECKO_BASE}/coins/{coin_id}/ohlc',
         params={'vs_currency': 'usd', 'days': days}, headers=_coingecko_headers(), timeout=20)
@@ -97,6 +100,11 @@ def get_klines(symbol, interval, limit=120):
     candles = candles[-limit:]
     if len(candles) < 55:
         raise ValueError(f'{interval} uchun yopilgan OHLC shamlar yetarli emas: {len(candles)} ta')
+    candle_age_ms = now - (candles[-1][0] + candle_ms)
+    logger.info('CoinGecko OHLC %s %s: last candle=%s, age_hours=%.2f',
+                symbol, interval, candles[-1][0], candle_age_ms / 3600000)
+    if candle_age_ms > max_age_ms:
+        raise ValueError(f'{interval} sham ma’lumoti eskirgan: oxirgi sham yopilganiga {candle_age_ms // 3600000} soat bo‘lgan')
     logger.info('CoinGecko OHLC candles fetched for %s (%s): %s', symbol, interval, len(candles))
     return candles
 def ema(values, period):
@@ -185,7 +193,7 @@ def analyze(symbol):
     updated_text = datetime.fromtimestamp(updated, tz=timezone.utc).astimezone(TASHKENT).strftime('%Y-%m-%d %H:%M:%S')
     age_text = f'{age // 60} daqiqa {age % 60} soniya'
     short = analyze_timeframe(symbol, '4h', 'Qisqa muddat')
-    medium = analyze_timeframe(symbol, '1d', 'Kunlik ko‘rinish')
+    medium = analyze_timeframe(symbol, '4d', 'O‘rta muddat (4 kunlik shamlar)')
     report = (
         f'📊 {symbol} — spot bozorining ta’limiy kuzatuvi\n\n'
         f'💵 CoinGecko joriy narxi: ${fmt(spot)}\n'
