@@ -156,7 +156,7 @@ def analyze_timeframe(symbol, interval, label):
             f"• MACD: {fmt(ml)} | Signal: {fmt(ms)} | Histogram: {fmt(mh)}\n"
             f"• Oxirgi 20 nuqtadagi tarixiy narx oralig‘i (USD): {fmt(recent_low)} – {fmt(recent_high)}\n"
             f""
-            f"• Hajm / oldingi 20 sham o'rtachasi: {vr:.2f}x\n• Holat: {status}")
+            f"• CoinGecko umumiy hajmi / oldingi 20 nuqta o'rtachasi: {vr:.2f}x\n• Holat: {status}")
     return {"status": status, "details": text}
 
 def analyze(symbol):
