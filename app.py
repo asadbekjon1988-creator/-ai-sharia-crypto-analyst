@@ -11,7 +11,7 @@ from telegram.ext import Application, CommandHandler, ContextTypes
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
 logger = logging.getLogger(__name__)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-BINANCE_BASE = "https://api.binance.com"
+BINANCE_BASES = ("https://api.binance.com", "https://api1.binance.com", "https://api2.binance.com", "https://api3.binance.com")
 WATCHLIST_FILE = Path(__file__).with_name("market_watchlist.json")
 SUBSCRIBERS_FILE = Path(__file__).with_name("subscribers.json")
 SYMBOL_RE = re.compile(r"^[A-Z0-9]{5,20}$")
@@ -49,13 +49,27 @@ def save_subscribers(ids):
     SUBSCRIBERS_FILE.write_text(json.dumps({"chat_ids": sorted(ids)}, indent=2), encoding="utf-8")
 
 def get_klines(symbol, interval, limit=120):
-    r = requests.get(f"{BINANCE_BASE}/api/v3/klines",
-                     params={"symbol": symbol, "interval": interval, "limit": limit}, timeout=15)
-    r.raise_for_status()
-    rows = r.json()
-    if not isinstance(rows, list) or len(rows) < 55:
-        raise ValueError("Not enough candles")
-    return rows
+    params = {"symbol": symbol, "interval": interval, "limit": limit}
+    last_error = None
+    for base in BINANCE_BASES:
+        try:
+            response = requests.get(f"{base}/api/v3/klines", params=params, timeout=12)
+            response.raise_for_status()
+            rows = response.json()
+            if not isinstance(rows, list) or len(rows) < 55:
+                raise ValueError("Not enough candles")
+            logger.info("Market data fetched for %s (%s) via %s", symbol, interval, base)
+            return rows
+        except requests.RequestException as exc:
+            last_error = exc
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            logger.warning(
+                "Market endpoint failed for %s via %s; HTTP=%s; error=%s",
+                symbol, base, status, type(exc).__name__
+            )
+    if last_error is not None:
+        raise last_error
+    raise requests.RequestException("All market data endpoints failed")
 
 def ema(values, period):
     if len(values) < period: return None
@@ -162,9 +176,10 @@ async def check_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         report, _ = await asyncio.to_thread(analyze, symbol)
         await update.message.reply_text(report)
-    except requests.RequestException:
-        logger.warning("Market API request failed for %s", symbol)
-        await update.message.reply_text("Bozor ma'lumotlari vaqtincha olinmadi.")
+    except requests.RequestException as exc:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        logger.exception("Market API request failed for %s; HTTP=%s", symbol, status)
+        await update.message.reply_text("Bozor ma'lumotlari vaqtincha olinmadi. Texnik sabab logga yozildi.")
     except (ValueError, KeyError, IndexError):
         logger.exception("Analysis failed for %s", symbol)
         await update.message.reply_text("Tahlilni hisoblashda xatolik yuz berdi.")
@@ -179,6 +194,7 @@ async def scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             report, _ = await asyncio.to_thread(analyze, symbol)
             await update.message.reply_text(report)
         except (requests.RequestException, ValueError, KeyError, IndexError):
+            logger.exception("Scan analysis failed for %s", symbol)
             await update.message.reply_text(f"{symbol}: ma'lumot olinmadi yoki tahlil xatosi.")
 
 async def learn_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -212,7 +228,7 @@ async def monitor_market(context: ContextTypes.DEFAULT_TYPE):
                     try: await context.bot.send_message(chat_id=chat_id, text=msg)
                     except Exception: logger.warning("Status alert delivery failed")
         except (requests.RequestException, ValueError, KeyError, IndexError):
-            logger.warning("Monitor could not analyze %s", symbol)
+            logger.exception("Monitor could not analyze %s", symbol)
 
 async def daily_report(context: ContextTypes.DEFAULT_TYPE):
     symbols = sorted(load_allowlist())
