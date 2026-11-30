@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import os
@@ -217,8 +218,20 @@ def main():
     app.add_handler(CommandHandler("list", list_command))
     app.add_handler(CommandHandler("check", check_command))
     app.add_handler(CommandHandler("scan", scan_command))
-    logger.info("AI Sharia Crypto Analyst bot is starting")
-    app.run_polling()
+    logger.info("AI Sharia Crypto Analyst bot is starting in webhook mode")
+    external_url = os.getenv("RENDER_EXTERNAL_URL")
+    if not external_url:
+        raise RuntimeError("RENDER_EXTERNAL_URL is required for webhook mode")
+    webhook_path = "telegram"
+    webhook_secret = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    app.run_webhook(
+        listen="0.0.0.0",
+        port=int(os.getenv("PORT", "10000")),
+        url_path=webhook_path,
+        webhook_url=f"{external_url.rstrip('/')}/{webhook_path}",
+        secret_token=webhook_secret,
+        drop_pending_updates=True,
+    )
 
 
 if __name__ == "__main__":
