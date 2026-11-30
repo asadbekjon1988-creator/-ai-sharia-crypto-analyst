@@ -15,6 +15,7 @@ logging.basicConfig(
     level=logging.INFO,
 )
 logger = logging.getLogger(__name__)
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 BINANCE_BASE = "https://api.binance.com"
 WHITELIST_FILE = Path(__file__).with_name("sharia_whitelist.json")
