@@ -100,11 +100,21 @@ def get_klines(symbol, interval, limit=120):
     candles = candles[-limit:]
     if len(candles) < 55:
         raise ValueError(f'{interval} uchun yopilgan OHLC shamlar yetarli emas: {len(candles)} ta')
-    candle_age_ms = now - (candles[-1][0] + candle_ms)
-    logger.info('CoinGecko OHLC %s %s: last candle=%s, age_hours=%.2f',
-                symbol, interval, candles[-1][0], candle_age_ms / 3600000)
+    candle_start_ms = candles[-1][0]
+    candle_close_ms = candle_start_ms + candle_ms
+    candle_age_ms = now - candle_close_ms
+    logger.info(
+        'CoinGecko OHLC %s %s: candles=%s, start=%s, close=%s, close_age_hours=%.2f',
+        symbol, interval, len(candles), candle_start_ms, candle_close_ms,
+        candle_age_ms / 3600000
+    )
+    if candle_age_ms < 0:
+        raise ValueError(f'{interval} sham hali yopilmagan; tahlilga qo‘shilmadi')
     if candle_age_ms > max_age_ms:
-        raise ValueError(f'{interval} sham ma’lumoti eskirgan: oxirgi sham yopilganiga {candle_age_ms // 3600000} soat bo‘lgan')
+        raise ValueError(
+            f'{interval} sham ma’lumoti eskirgan: oxirgi sham yopilganiga '
+            f'{candle_age_ms // 3600000} soat bo‘lgan'
+        )
     logger.info('CoinGecko OHLC candles fetched for %s (%s): %s', symbol, interval, len(candles))
     return candles
 def ema(values, period):
@@ -168,11 +178,19 @@ def analyze_timeframe(symbol, interval, label):
     elif last > e20 and mh is not None and mh > 0 and 45 <= r <= 68: status = 'Ijobiy indikatorlar kuzatilmoqda'
     elif (e50 is not None and last < e50) or r >= 75 or r <= 25: status = 'Ehtiyotkor kuzatish'
     else: status = 'Kuzatish'
-    candle_time = datetime.fromtimestamp(rows[-1][0] / 1000, tz=timezone.utc).astimezone(TASHKENT)
-    candle_label = candle_time.strftime('%Y-%m-%d %H:%M')
+    candle_start = datetime.fromtimestamp(
+        rows[-1][0] / 1000, tz=timezone.utc
+    ).astimezone(TASHKENT)
+    candle_close = datetime.fromtimestamp(
+        (rows[-1][0] + (4 * 60 * 60 * 1000 if interval == '4h' else 4 * 24 * 60 * 60 * 1000)) / 1000,
+        tz=timezone.utc
+    ).astimezone(TASHKENT)
+    candle_start_label = candle_start.strftime('%Y-%m-%d %H:%M')
+    candle_close_label = candle_close.strftime('%Y-%m-%d %H:%M')
     details = (
         f'{label} ({interval}):\n'
-        f'• Oxirgi yopilgan sham vaqti (Toshkent): {candle_label}\n'
+        f'• Oxirgi yopilgan sham boshlangan vaqt (Toshkent): {candle_start_label}\n'
+        f'• Sham yopilgan vaqt (Toshkent): {candle_close_label}\n'
         f'• Sham yopilish narxi (USD): {fmt(last)}\n'
         f'• Trend: {trend}\n'
         f'• EMA20: {fmt(e20)} | EMA50: {fmt(e50)}\n'
