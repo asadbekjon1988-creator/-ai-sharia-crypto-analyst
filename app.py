@@ -1,8 +1,9 @@
-import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import logging
 import os
 import re
+import threading
 from pathlib import Path
 
 import requests
@@ -208,30 +209,35 @@ async def scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(f"{symbol}: tahlil xatosi.")
 
 
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(b"AI Sharia Crypto Analyst is running")
+
+    def log_message(self, format, *args):
+        return
+
+
 def main():
     token = os.getenv("BOT_TOKEN")
     if not token:
         raise RuntimeError("BOT_TOKEN environment variable is required")
+
     app = Application.builder().token(token).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("list", list_command))
     app.add_handler(CommandHandler("check", check_command))
     app.add_handler(CommandHandler("scan", scan_command))
-    logger.info("AI Sharia Crypto Analyst bot is starting in webhook mode")
-    external_url = os.getenv("RENDER_EXTERNAL_URL")
-    if not external_url:
-        raise RuntimeError("RENDER_EXTERNAL_URL is required for webhook mode")
-    webhook_path = "telegram"
-    webhook_secret = hashlib.sha256(token.encode("utf-8")).hexdigest()
-    app.run_webhook(
-        listen="0.0.0.0",
-        port=int(os.getenv("PORT", "10000")),
-        url_path=webhook_path,
-        webhook_url=f"{external_url.rstrip('/')}/{webhook_path}",
-        secret_token=webhook_secret,
-        drop_pending_updates=True,
-    )
+
+    port = int(os.getenv("PORT", "10000"))
+    health_server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    threading.Thread(target=health_server.serve_forever, daemon=True).start()
+
+    logger.info("AI Sharia Crypto Analyst bot is starting in polling mode")
+    app.run_polling(drop_pending_updates=True)
 
 
 if __name__ == "__main__":
