@@ -2,6 +2,7 @@ from datetime import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from zoneinfo import ZoneInfo
+import asyncio
 import json, logging, os, re, threading
 import requests
 from telegram import Update
@@ -11,20 +12,31 @@ logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", le
 logger = logging.getLogger(__name__)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 BINANCE_BASE = "https://api.binance.com"
-WHITELIST_FILE = Path(__file__).with_name("sharia_whitelist.json")
+WATCHLIST_FILE = Path(__file__).with_name("market_watchlist.json")
 SUBSCRIBERS_FILE = Path(__file__).with_name("subscribers.json")
 SYMBOL_RE = re.compile(r"^[A-Z0-9]{5,20}$")
 TASHKENT = ZoneInfo("Asia/Tashkent")
 
 def load_allowlist():
+    """Foydalanuvchi kiritgan ta'limiy kuzatuv juftliklarini yuklaydi.
+    Bu ro'yxat shariatga muvofiqlik tasdig'i hisoblanmaydi.
+    """
     try:
-        data = json.loads(WHITELIST_FILE.read_text(encoding="utf-8"))
-        return {x["symbol"].upper(): x for x in data.get("assets", [])
-                if x.get("reviewed") is True and x.get("reviewer") and x.get("review_date")
-                and x.get("source") and isinstance(x.get("symbol"), str)
-                and SYMBOL_RE.fullmatch(x["symbol"].upper())}
-    except (OSError, json.JSONDecodeError, TypeError, KeyError) as exc:
-        logger.error("Allowlist load failed: %s", exc)
+        data = json.loads(WATCHLIST_FILE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {}
+        symbols = data.get("symbols", [])
+        if not isinstance(symbols, list):
+            return {}
+        valid = set()
+        for item in symbols:
+            if isinstance(item, str):
+                symbol = item.upper()
+                if SYMBOL_RE.fullmatch(symbol):
+                    valid.add(symbol)
+        return {symbol: {"symbol": symbol} for symbol in valid}
+    except (OSError, json.JSONDecodeError, TypeError) as exc:
+        logger.error("Watchlist load failed: %s", exc)
         return {}
 
 def load_subscribers():
@@ -64,15 +76,30 @@ def rsi(values, period=14):
     if ag == 0: return 0.0
     return 100 - 100/(1 + ag/al)
 
+def ema_series(values, period):
+    """O(n) EMA seriyasi — MACD hisobini tezlashtiradi."""
+    if len(values) < period:
+        return []
+    alpha = 2 / (period + 1)
+    value = sum(values[:period]) / period
+    out = [value]
+    for x in values[period:]:
+        value = alpha * x + (1 - alpha) * value
+        out.append(value)
+    return out
+
 def macd(values):
-    if len(values) < 35: return None, None, None
-    line = []
-    for i in range(1, len(values)+1):
-        a, b = ema(values[:i], 12), ema(values[:i], 26)
-        if a is not None and b is not None: line.append(a-b)
-    signal = ema(line, 9)
-    if signal is None: return None, None, None
-    return line[-1], signal, line[-1]-signal
+    if len(values) < 35:
+        return None, None, None
+    e12 = ema_series(values, 12)
+    e26 = ema_series(values, 26)
+    offset = 26 - 12
+    line = [e12[i + offset] - e26[i] for i in range(len(e26))]
+    signal_series = ema_series(line, 9)
+    if not signal_series:
+        return None, None, None
+    signal = signal_series[-1]
+    return line[-1], signal, line[-1] - signal
 
 def fmt(x): return "N/A" if x is None else f"{x:,.6g}"
 
@@ -105,12 +132,11 @@ def analyze(symbol):
     symbol = symbol.upper()
     allowed = load_allowlist()
     if symbol not in allowed:
-        return (f"{symbol} tahlil qilinmadi: u inson tekshirgan Sharia-review allowlistida yo'q. "
-                "Tekshiruv manbasi, tekshiruvchi va sana bo'lmasa, bot aktivni tasdiqlangan deb ko'rsatmaydi."), None
+        return (f"{symbol} ta'limiy kuzatuv ro'yxatida yo'q. Bu ro'yxat shariatga muvofiqlikni tasdiqlamaydi."), None
     short, medium = analyze_timeframe(symbol, "4h", "Qisqa muddat"), analyze_timeframe(symbol, "1d", "O'rta muddat")
     rec = allowed[symbol]
     report = (f"📊 {symbol} — spot bozorining ta'limiy tahlili\n\n{short['details']}\n\n{medium['details']}\n\n"
-              f"Shariat tekshiruvi qaydi: {rec['review_date']} | Tekshirgan: {rec['reviewer']} | Manba: {rec['source']}\n\n"
+              "Ro'yxat: foydalanuvchi kiritgan ta'limiy kuzatuv juftligi; shariatga muvofiqlik mustaqil tasdiqlanmagan.\n\n"
               "Limit order — narx chegarasi bilan beriladigan buyurtma turi; bajarilishi kafolatlanmaydi. "
               "Bot individual limit narx yoki pul miqdorini belgilamaydi.\n"
               "Indikatorlar va darajalar xato bo'lishi mumkin. Bu moliyaviy maslahat, fatvo yoki savdo signali emas.")
@@ -124,7 +150,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def list_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     items = sorted(load_allowlist())
-    await update.message.reply_text("Allowlist bo'sh. Hozircha inson tekshirgan aktiv yo'q." if not items else "Tekshiruv qaydi bor juftliklar: " + ", ".join(items))
+    await update.message.reply_text("Allowlist bo'sh. Hozircha inson tekshirgan aktiv yo'q." if not items else "Ta'limiy kuzatuv juftliklari (shariat tasdig'i emas): " + ", ".join(items))
 
 async def check_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
@@ -134,7 +160,7 @@ async def check_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Juftlik belgisi noto'g'ri."); return
     await update.message.reply_text("Bozor ma'lumotlari olinmoqda...")
     try:
-        report, _ = analyze(symbol)
+        report, _ = await asyncio.to_thread(analyze, symbol)
         await update.message.reply_text(report)
     except requests.RequestException:
         logger.warning("Market API request failed for %s", symbol)
@@ -150,7 +176,7 @@ async def scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"{len(symbols)} ta juftlik tekshirilmoqda...")
     for symbol in symbols[:10]:
         try:
-            report, _ = analyze(symbol)
+            report, _ = await asyncio.to_thread(analyze, symbol)
             await update.message.reply_text(report)
         except (requests.RequestException, ValueError, KeyError, IndexError):
             await update.message.reply_text(f"{symbol}: ma'lumot olinmadi yoki tahlil xatosi.")
@@ -177,7 +203,7 @@ async def monitor_market(context: ContextTypes.DEFAULT_TYPE):
     old_states = context.application.bot_data.setdefault("last_status", {})
     for symbol in sorted(load_allowlist())[:10]:
         try:
-            _, data = analyze(symbol)
+            _, data = await asyncio.to_thread(analyze, symbol)
             state = data["short"]["status"]
             old = old_states.get(symbol); old_states[symbol] = state
             if old is not None and old != state:
@@ -195,7 +221,7 @@ async def daily_report(context: ContextTypes.DEFAULT_TYPE):
         try:
             await context.bot.send_message(chat_id=chat_id, text="☀️ Kunlik bozor kuzatuvi. Bu hisobot savdo tavsiyasi emas.")
             for symbol in symbols[:10]:
-                report, _ = analyze(symbol)
+                report, _ = await asyncio.to_thread(analyze, symbol)
                 await context.bot.send_message(chat_id=chat_id, text=report)
         except Exception: logger.warning("Daily report delivery failed")
 
@@ -215,7 +241,7 @@ def main():
         ("unsubscribe", unsubscribe_command)
     ]: app.add_handler(CommandHandler(command, handler))
     if app.job_queue:
-        app.job_queue.run_repeating(monitor_market, interval=1800, first=60, name="market-monitor")
+        app.job_queue.run_repeating(monitor_market, interval=600, first=60, name="market-monitor")
         app.job_queue.run_daily(daily_report, time=time(8, 0, tzinfo=TASHKENT), name="daily-report")
     else: logger.error("JobQueue unavailable; scheduled reports disabled")
     port = int(os.getenv("PORT", "10000"))
