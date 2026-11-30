@@ -1,245 +1,227 @@
+from datetime import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
-import json
-import logging
-import os
-import re
-import threading
 from pathlib import Path
-
+from zoneinfo import ZoneInfo
+import json, logging, os, re, threading
 import requests
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes
 
-logging.basicConfig(
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    level=logging.INFO,
-)
+logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
 logger = logging.getLogger(__name__)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-
 BINANCE_BASE = "https://api.binance.com"
 WHITELIST_FILE = Path(__file__).with_name("sharia_whitelist.json")
+SUBSCRIBERS_FILE = Path(__file__).with_name("subscribers.json")
 SYMBOL_RE = re.compile(r"^[A-Z0-9]{5,20}$")
-
+TASHKENT = ZoneInfo("Asia/Tashkent")
 
 def load_allowlist():
     try:
         data = json.loads(WHITELIST_FILE.read_text(encoding="utf-8"))
-        assets = data.get("assets", [])
-        return {
-            item["symbol"].upper(): item
-            for item in assets
-            if item.get("reviewed") is True
-            and item.get("reviewer")
-            and item.get("review_date")
-            and item.get("source")
-            and isinstance(item.get("symbol"), str)
-            and SYMBOL_RE.fullmatch(item["symbol"].upper())
-        }
+        return {x["symbol"].upper(): x for x in data.get("assets", [])
+                if x.get("reviewed") is True and x.get("reviewer") and x.get("review_date")
+                and x.get("source") and isinstance(x.get("symbol"), str)
+                and SYMBOL_RE.fullmatch(x["symbol"].upper())}
     except (OSError, json.JSONDecodeError, TypeError, KeyError) as exc:
-        logger.error("Could not load allowlist: %s", exc)
+        logger.error("Allowlist load failed: %s", exc)
         return {}
 
+def load_subscribers():
+    try:
+        return set(int(x) for x in json.loads(SUBSCRIBERS_FILE.read_text()).get("chat_ids", []))
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        return set()
+
+def save_subscribers(ids):
+    SUBSCRIBERS_FILE.write_text(json.dumps({"chat_ids": sorted(ids)}, indent=2), encoding="utf-8")
 
 def get_klines(symbol, interval, limit=120):
-    response = requests.get(
-        f"{BINANCE_BASE}/api/v3/klines",
-        params={"symbol": symbol, "interval": interval, "limit": limit},
-        timeout=15,
-    )
-    response.raise_for_status()
-    return response.json()
-
+    r = requests.get(f"{BINANCE_BASE}/api/v3/klines",
+                     params={"symbol": symbol, "interval": interval, "limit": limit}, timeout=15)
+    r.raise_for_status()
+    rows = r.json()
+    if not isinstance(rows, list) or len(rows) < 55:
+        raise ValueError("Not enough candles")
+    return rows
 
 def ema(values, period):
-    if len(values) < period:
-        return None
+    if len(values) < period: return None
     alpha = 2 / (period + 1)
-    result = sum(values[:period]) / period
-    for value in values[period:]:
-        result = alpha * value + (1 - alpha) * result
-    return result
-
+    value = sum(values[:period]) / period
+    for x in values[period:]: value = alpha * x + (1 - alpha) * value
+    return value
 
 def rsi(values, period=14):
-    if len(values) <= period:
-        return None
-    changes = [values[i] - values[i - 1] for i in range(1, len(values))]
-    gains = [max(change, 0) for change in changes]
-    losses = [max(-change, 0) for change in changes]
-    avg_gain = sum(gains[:period]) / period
-    avg_loss = sum(losses[:period]) / period
+    if len(values) <= period: return None
+    changes = [values[i] - values[i-1] for i in range(1, len(values))]
+    gains, losses = [max(x, 0) for x in changes], [max(-x, 0) for x in changes]
+    ag, al = sum(gains[:period])/period, sum(losses[:period])/period
     for i in range(period, len(gains)):
-        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
-        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
-    if avg_loss == 0:
-        return 100.0
-    return 100 - (100 / (1 + avg_gain / avg_loss))
+        ag = (ag*(period-1)+gains[i])/period
+        al = (al*(period-1)+losses[i])/period
+    if al == 0: return 100.0
+    if ag == 0: return 0.0
+    return 100 - 100/(1 + ag/al)
 
+def macd(values):
+    if len(values) < 35: return None, None, None
+    line = []
+    for i in range(1, len(values)+1):
+        a, b = ema(values[:i], 12), ema(values[:i], 26)
+        if a is not None and b is not None: line.append(a-b)
+    signal = ema(line, 9)
+    if signal is None: return None, None, None
+    return line[-1], signal, line[-1]-signal
 
-def fmt(value):
-    if value is None:
-        return "N/A"
-    return f"{value:,.6g}"
-
+def fmt(x): return "N/A" if x is None else f"{x:,.6g}"
 
 def analyze_timeframe(symbol, interval, label):
-    rows = get_klines(symbol, interval)
-    closes = [float(row[4]) for row in rows]
-    highs = [float(row[2]) for row in rows]
-    lows = [float(row[3]) for row in rows]
-    volumes = [float(row[5]) for row in rows]
-    last = closes[-1]
-    e20 = ema(closes, 20)
-    e50 = ema(closes, 50)
-    r = rsi(closes)
-    support = min(lows[-20:])
-    resistance = max(highs[-20:])
-    avg_volume = sum(volumes[-21:-1]) / max(len(volumes[-21:-1]), 1)
-    volume_ratio = volumes[-1] / avg_volume if avg_volume else 0
-
-    if e20 is not None and e50 is not None:
-        if last > e20 > e50:
-            trend = "Ko'tarilish (narx > EMA20 > EMA50)"
-        elif last < e20 < e50:
-            trend = "Pasayish (narx < EMA20 < EMA50)"
-        else:
-            trend = "Aralash / yonlama"
-    else:
-        trend = "Ma'lumot yetarli emas"
-
-    return (
-        f"{label} ({interval}):\n"
-        f"• Oxirgi yopilish: {fmt(last)}\n"
-        f"• Trend: {trend}\n"
-        f"• EMA20: {fmt(e20)} | EMA50: {fmt(e50)}\n"
-        f"• RSI14: {fmt(r)}\n"
-        f"• Taxminiy support (20 sham): {fmt(support)}\n"
-        f"• Taxminiy resistance (20 sham): {fmt(resistance)}\n"
-        f"• Hajm / 20 sham o'rtachasi: {volume_ratio:.2f}x"
-    )
-
+    rows = get_klines(symbol, interval)[:-1]  # use closed candles only
+    closes = [float(x[4]) for x in rows]
+    highs, lows = [float(x[2]) for x in rows], [float(x[3]) for x in rows]
+    volumes = [float(x[5]) for x in rows]
+    last, e20, e50, r = closes[-1], ema(closes, 20), ema(closes, 50), rsi(closes)
+    ml, ms, mh = macd(closes)
+    support, resistance = min(lows[-20:]), max(highs[-20:])
+    avgvol = sum(volumes[-21:-1]) / max(1, len(volumes[-21:-1]))
+    vr = volumes[-1] / avgvol if avgvol else 0
+    if e20 is not None and e50 is not None and last > e20 > e50: trend = "Ko'tarilish yo'nalishi"
+    elif e20 is not None and e50 is not None and last < e20 < e50: trend = "Pasayish yo'nalishi"
+    else: trend = "Aralash / yonlama"
+    if r is None or mh is None: status = "Noaniq"
+    elif last > e20 > e50 and mh > 0 and 45 <= r <= 68: status = "Shartlar shakllanmoqda (faqat kuzatuv)"
+    elif last < e50 or r >= 75 or r <= 25: status = "Ehtiyotkor kuzatish"
+    else: status = "Kuzatish"
+    text = (f"{label} ({interval}):\n• Oxirgi yopilgan sham: {fmt(last)}\n• Trend: {trend}\n"
+            f"• EMA20: {fmt(e20)} | EMA50: {fmt(e50)}\n• RSI14: {fmt(r)}\n"
+            f"• MACD: {fmt(ml)} | Signal: {fmt(ms)} | Histogram: {fmt(mh)}\n"
+            f"• Taxminiy support (20 sham): {fmt(support)}\n"
+            f"• Taxminiy resistance (20 sham): {fmt(resistance)}\n"
+            f"• Hajm / oldingi 20 sham o'rtachasi: {vr:.2f}x\n• Holat: {status}")
+    return {"status": status, "details": text}
 
 def analyze(symbol):
     symbol = symbol.upper()
     allowed = load_allowlist()
     if symbol not in allowed:
-        return (
-            f"{symbol} tahlil qilinmadi: u shariat bo'yicha inson tomonidan "
-            "tekshirilgan allowlist ro'yxatida yo'q. Avval manba va tekshiruv "
-            "ma'lumotlarini inson kiritishi kerak."
-        )
-    short = analyze_timeframe(symbol, "4h", "Qisqa muddat")
-    medium = analyze_timeframe(symbol, "1d", "O'rta muddat")
-    record = allowed[symbol]
-    return (
-        f"📊 {symbol} — spot bozor texnik ko'rinishi\n\n"
-        f"{short}\n\n{medium}\n\n"
-        f"Shariat tekshiruvi qaydi: {record['review_date']} | "
-        f"Tekshirgan: {record['reviewer']} | Manba: {record['source']}\n\n"
-        "Eslatma: bu bot shariat hukmi bermaydi; qayd faqat inson kiritgan "
-        "tekshiruv ma'lumotidir. Indikatorlar taxminiy, moliyaviy maslahat emas."
-    )
-
+        return (f"{symbol} tahlil qilinmadi: u inson tekshirgan Sharia-review allowlistida yo'q. "
+                "Tekshiruv manbasi, tekshiruvchi va sana bo'lmasa, bot aktivni tasdiqlangan deb ko'rsatmaydi."), None
+    short, medium = analyze_timeframe(symbol, "4h", "Qisqa muddat"), analyze_timeframe(symbol, "1d", "O'rta muddat")
+    rec = allowed[symbol]
+    report = (f"📊 {symbol} — spot bozorining ta'limiy tahlili\n\n{short['details']}\n\n{medium['details']}\n\n"
+              f"Shariat tekshiruvi qaydi: {rec['review_date']} | Tekshirgan: {rec['reviewer']} | Manba: {rec['source']}\n\n"
+              "Limit order — narx chegarasi bilan beriladigan buyurtma turi; bajarilishi kafolatlanmaydi. "
+              "Bot individual limit narx yoki pul miqdorini belgilamaydi.\n"
+              "Indikatorlar va darajalar xato bo'lishi mumkin. Bu moliyaviy maslahat, fatvo yoki savdo signali emas.")
+    return report, {"short": short, "medium": medium}
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "Assalomu alaykum! AI Sharia Crypto Analyst botiga xush kelibsiz.\n"
-        "Bot faqat inson tomonidan tekshirilib allowlistga kiritilgan juftliklarni "
-        "tahlil qiladi. Buyruqlar: /help"
-    )
-
+    await update.message.reply_text("Assalomu alaykum! AI Sharia Crypto Analyst. Bot spot bozorini ta'limiy tahlil qiladi, savdo bajarmaydi. /help")
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "/list — ruxsat ro'yxatidagi juftliklar\n"
-        "/check BTCUSDT — bitta juftlik tahlili\n"
-        "/scan — ro'yxatdagi barcha juftliklar\n"
-        "/help — yordam"
-    )
-
+    await update.message.reply_text("/list — tekshirilgan ro'yxat\n/check BTCUSDT — tahlil\n/scan — barcha ro'yxat\n/learn — indikator va risk qo'llanmasi\n/subscribe — xabarlarga obuna\n/unsubscribe — obunani to'xtatish\n/help — yordam")
 
 async def list_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    allowed = load_allowlist()
-    if not allowed:
-        await update.message.reply_text(
-            "Allowlist hozircha bo'sh. sharia_whitelist.json fayliga "
-            "inson tekshirgan aktivlar kiritilmagan."
-        )
-        return
-    await update.message.reply_text("Allowlist: " + ", ".join(sorted(allowed)))
-
+    items = sorted(load_allowlist())
+    await update.message.reply_text("Allowlist bo'sh. Hozircha inson tekshirgan aktiv yo'q." if not items else "Tekshiruv qaydi bor juftliklar: " + ", ".join(items))
 
 async def check_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
-        await update.message.reply_text("Foydalanish: /check BTCUSDT")
-        return
+        await update.message.reply_text("Foydalanish: /check BTCUSDT"); return
     symbol = context.args[0].upper()
     if not SYMBOL_RE.fullmatch(symbol):
-        await update.message.reply_text("Juftlik belgisi noto'g'ri.")
-        return
+        await update.message.reply_text("Juftlik belgisi noto'g'ri."); return
     await update.message.reply_text("Bozor ma'lumotlari olinmoqda...")
     try:
-        report = analyze(symbol)
+        report, _ = analyze(symbol)
         await update.message.reply_text(report)
-    except requests.RequestException as exc:
-        logger.warning("Market API error: %s", exc)
-        await update.message.reply_text(
-            "Bozor ma'lumotlarini olishda xatolik. Keyinroq urinib ko'ring."
-        )
-    except (ValueError, KeyError, IndexError) as exc:
-        logger.exception("Analysis error: %s", exc)
-        await update.message.reply_text(
-            "Tahlilni hisoblashda xatolik yuz berdi."
-        )
-
+    except requests.RequestException:
+        logger.warning("Market API request failed for %s", symbol)
+        await update.message.reply_text("Bozor ma'lumotlari vaqtincha olinmadi.")
+    except (ValueError, KeyError, IndexError):
+        logger.exception("Analysis failed for %s", symbol)
+        await update.message.reply_text("Tahlilni hisoblashda xatolik yuz berdi.")
 
 async def scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     symbols = sorted(load_allowlist())
     if not symbols:
-        await update.message.reply_text("Allowlist bo'sh. Hozircha skan qilinadigan aktiv yo'q.")
-        return
+        await update.message.reply_text("Allowlist bo'sh. Tekshirilgan aktiv yo'q."); return
     await update.message.reply_text(f"{len(symbols)} ta juftlik tekshirilmoqda...")
-    for symbol in symbols[:5]:
+    for symbol in symbols[:10]:
         try:
-            await update.message.reply_text(analyze(symbol))
-        except requests.RequestException:
-            await update.message.reply_text(f"{symbol}: bozor ma'lumotlari vaqtincha olinmadi.")
-        except (ValueError, KeyError, IndexError):
-            logger.exception("Scan failed for %s", symbol)
-            await update.message.reply_text(f"{symbol}: tahlil xatosi.")
+            report, _ = analyze(symbol)
+            await update.message.reply_text(report)
+        except (requests.RequestException, ValueError, KeyError, IndexError):
+            await update.message.reply_text(f"{symbol}: ma'lumot olinmadi yoki tahlil xatosi.")
 
+async def learn_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "📘 Qisqa qo'llanma\n• RSI — narx harakati tezligini o'lchaydi; yakka holda qaror bermaydi.\n"
+        "• MACD — EMA farqlari orqali momentumni ko'rsatadi.\n• EMA20/EMA50 — trendni silliqlab ko'rsatadi.\n"
+        "• Support/resistance — oldingi narxlardan hisoblangan taxminiy zonalar.\n"
+        "• Limit order — belgilangan narx yoki qulayroq narxda bajarilishini so'raydi, ammo bajarilishi kafolatlanmaydi.\n"
+        "• Risk — narx o'zgarishi, likvidlik va ma'lumot xatolari ehtimoli.\n"
+        "Bot shaxsiy kirish narxi, stop-loss, take-profit yoki savdo miqdorini tavsiya qilmaydi."
+    )
+
+async def subscribe_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    ids = load_subscribers(); ids.add(update.effective_chat.id); save_subscribers(ids)
+    await update.message.reply_text("Obuna yoqildi. Tekshirilgan aktivlar bo'lsa, kunlik hisobot va holat o'zgarganidagi xabarlar yuboriladi.")
+
+async def unsubscribe_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    ids = load_subscribers(); ids.discard(update.effective_chat.id); save_subscribers(ids)
+    await update.message.reply_text("Xabar obunasi to'xtatildi.")
+
+async def monitor_market(context: ContextTypes.DEFAULT_TYPE):
+    old_states = context.application.bot_data.setdefault("last_status", {})
+    for symbol in sorted(load_allowlist())[:10]:
+        try:
+            _, data = analyze(symbol)
+            state = data["short"]["status"]
+            old = old_states.get(symbol); old_states[symbol] = state
+            if old is not None and old != state:
+                msg = f"🔔 {symbol}: 4 soatlik kuzatuv holati o'zgardi: {old} → {state}. Bu savdo signali emas; /check {symbol}"
+                for chat_id in load_subscribers():
+                    try: await context.bot.send_message(chat_id=chat_id, text=msg)
+                    except Exception: logger.warning("Status alert delivery failed")
+        except (requests.RequestException, ValueError, KeyError, IndexError):
+            logger.warning("Monitor could not analyze %s", symbol)
+
+async def daily_report(context: ContextTypes.DEFAULT_TYPE):
+    symbols = sorted(load_allowlist())
+    if not symbols: return
+    for chat_id in load_subscribers():
+        try:
+            await context.bot.send_message(chat_id=chat_id, text="☀️ Kunlik bozor kuzatuvi. Bu hisobot savdo tavsiyasi emas.")
+            for symbol in symbols[:10]:
+                report, _ = analyze(symbol)
+                await context.bot.send_message(chat_id=chat_id, text=report)
+        except Exception: logger.warning("Daily report delivery failed")
 
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
-        self.end_headers()
-        self.wfile.write(b"AI Sharia Crypto Analyst is running")
-
-    def log_message(self, format, *args):
-        return
-
+        self.send_response(200); self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.end_headers(); self.wfile.write(b"AI Sharia Crypto Analyst is running")
+    def log_message(self, format, *args): return
 
 def main():
     token = os.getenv("BOT_TOKEN")
-    if not token:
-        raise RuntimeError("BOT_TOKEN environment variable is required")
-
+    if not token: raise RuntimeError("BOT_TOKEN environment variable is required")
     app = Application.builder().token(token).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("help", help_command))
-    app.add_handler(CommandHandler("list", list_command))
-    app.add_handler(CommandHandler("check", check_command))
-    app.add_handler(CommandHandler("scan", scan_command))
-
+    for command, handler in [
+        ("start", start), ("help", help_command), ("list", list_command), ("check", check_command),
+        ("scan", scan_command), ("learn", learn_command), ("subscribe", subscribe_command),
+        ("unsubscribe", unsubscribe_command)
+    ]: app.add_handler(CommandHandler(command, handler))
+    if app.job_queue:
+        app.job_queue.run_repeating(monitor_market, interval=1800, first=60, name="market-monitor")
+        app.job_queue.run_daily(daily_report, time=time(8, 0, tzinfo=TASHKENT), name="daily-report")
+    else: logger.error("JobQueue unavailable; scheduled reports disabled")
     port = int(os.getenv("PORT", "10000"))
-    health_server = HTTPServer(("0.0.0.0", port), HealthHandler)
-    threading.Thread(target=health_server.serve_forever, daemon=True).start()
-
+    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
     logger.info("AI Sharia Crypto Analyst bot is starting in polling mode")
     app.run_polling(drop_pending_updates=True)
 
-
-if __name__ == "__main__":
-    main()
+if __name__ == "__main__": main()
