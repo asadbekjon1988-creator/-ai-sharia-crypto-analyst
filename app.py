@@ -274,7 +274,7 @@ def main():
         ("unsubscribe", unsubscribe_command)
     ]: app.add_handler(CommandHandler(command, handler))
     if app.job_queue:
-        app.job_queue.run_repeating(monitor_market, interval=7200, first=60, name="market-monitor")
+        app.job_queue.run_repeating(monitor_market, interval=600, first=60, name="market-monitor")
         app.job_queue.run_daily(daily_report, time=time(8, 0, tzinfo=TASHKENT), name="daily-report")
     else: logger.error("JobQueue unavailable; scheduled reports disabled")
     port = int(os.getenv("PORT", "10000"))
