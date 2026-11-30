@@ -146,11 +146,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("Assalomu alaykum! AI Sharia Crypto Analyst. Bot spot bozorini ta'limiy tahlil qiladi, savdo bajarmaydi. /help")
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("/list — tekshirilgan ro'yxat\n/check BTCUSDT — tahlil\n/scan — barcha ro'yxat\n/learn — indikator va risk qo'llanmasi\n/subscribe — xabarlarga obuna\n/unsubscribe — obunani to'xtatish\n/help — yordam")
+    await update.message.reply_text("/list — ta'limiy kuzatuv ro'yxati\n/check BTCUSDT — indikatorlarni ko'rish\n/scan — kuzatuv ro'yxatini ko'rish\n/learn — indikator va risk qo'llanmasi\n/subscribe — xabarlarga obuna\n/unsubscribe — obunani to'xtatish\n/help — yordam")
 
 async def list_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     items = sorted(load_allowlist())
-    await update.message.reply_text("Allowlist bo'sh. Hozircha inson tekshirgan aktiv yo'q." if not items else "Ta'limiy kuzatuv juftliklari (shariat tasdig'i emas): " + ", ".join(items))
+    await update.message.reply_text("Kuzatuv ro'yxati bo'sh." if not items else "Ta'limiy kuzatuv juftliklari (shariat tasdig'i emas): " + ", ".join(items))
 
 async def check_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
@@ -193,7 +193,7 @@ async def learn_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def subscribe_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ids = load_subscribers(); ids.add(update.effective_chat.id); save_subscribers(ids)
-    await update.message.reply_text("Obuna yoqildi. Tekshirilgan aktivlar bo'lsa, kunlik hisobot va holat o'zgarganidagi xabarlar yuboriladi.")
+    await update.message.reply_text("Obuna yoqildi. Kuzatuv ro'yxatidagi juftliklar bo'yicha ta'limiy hisobotlar yuboriladi.")
 
 async def unsubscribe_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ids = load_subscribers(); ids.discard(update.effective_chat.id); save_subscribers(ids)
