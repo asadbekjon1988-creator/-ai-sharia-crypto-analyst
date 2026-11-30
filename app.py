@@ -11,7 +11,12 @@ from telegram.ext import Application, CommandHandler, ContextTypes
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
 logger = logging.getLogger(__name__)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-BINANCE_BASES = ("https://api.binance.com", "https://api1.binance.com", "https://api2.binance.com", "https://api3.binance.com")
+COINGECKO_BASE = "https://api.coingecko.com/api/v3"
+COIN_IDS = {
+    "BTCUSDT": "bitcoin", "ETHUSDT": "ethereum", "BNBUSDT": "binancecoin",
+    "SOLUSDT": "solana", "XRPUSDT": "ripple", "ADAUSDT": "cardano",
+    "DOGEUSDT": "dogecoin", "AVAXUSDT": "avalanche-2"
+}
 WATCHLIST_FILE = Path(__file__).with_name("market_watchlist.json")
 SUBSCRIBERS_FILE = Path(__file__).with_name("subscribers.json")
 SYMBOL_RE = re.compile(r"^[A-Z0-9]{5,20}$")
@@ -49,27 +54,39 @@ def save_subscribers(ids):
     SUBSCRIBERS_FILE.write_text(json.dumps({"chat_ids": sorted(ids)}, indent=2), encoding="utf-8")
 
 def get_klines(symbol, interval, limit=120):
-    params = {"symbol": symbol, "interval": interval, "limit": limit}
-    last_error = None
-    for base in BINANCE_BASES:
-        try:
-            response = requests.get(f"{base}/api/v3/klines", params=params, timeout=12)
-            response.raise_for_status()
-            rows = response.json()
-            if not isinstance(rows, list) or len(rows) < 55:
-                raise ValueError("Not enough candles")
-            logger.info("Market data fetched for %s (%s) via %s", symbol, interval, base)
-            return rows
-        except requests.RequestException as exc:
-            last_error = exc
-            status = getattr(getattr(exc, "response", None), "status_code", None)
-            logger.warning(
-                "Market endpoint failed for %s via %s; HTTP=%s; error=%s",
-                symbol, base, status, type(exc).__name__
-            )
-    if last_error is not None:
-        raise last_error
-    raise requests.RequestException("All market data endpoints failed")
+    """CoinGecko tarixiy narx ma'lumotlari; 4h uchun 30 kunlik soatlik nuqtalar."""
+    coin_id = COIN_IDS.get(symbol.upper())
+    if not coin_id:
+        raise ValueError("Bu aktiv CoinGecko xaritasida topilmadi")
+    api_key = os.getenv("COINGECKO_API_KEY")
+    if not api_key:
+        raise RuntimeError("COINGECKO_API_KEY Render Environment'da topilmadi")
+    days = "30" if interval == "4h" else "365"
+    response = requests.get(
+        f"{COINGECKO_BASE}/coins/{coin_id}/market_chart",
+        params={"vs_currency": "usd", "days": days},
+        headers={"x-cg-demo-api-key": api_key},
+        timeout=20,
+    )
+    response.raise_for_status()
+    data = response.json()
+    prices = data.get("prices", [])
+    volumes = data.get("total_volumes", [])
+    if not isinstance(prices, list) or len(prices) < 55:
+        raise ValueError("CoinGecko yetarli tarixiy narx ma'lumotini qaytarmadi")
+    volume_by_time = {int(x[0]): float(x[1]) for x in volumes if isinstance(x, list) and len(x) >= 2}
+    rows = []
+    selected = prices[::4] if interval == "4h" else prices
+    for point in selected[-limit:]:
+        if not isinstance(point, list) or len(point) < 2:
+            continue
+        timestamp, price = int(point[0]), float(point[1])
+        volume = volume_by_time.get(timestamp, 0.0)
+        rows.append([timestamp, price, price, price, price, volume])
+    if len(rows) < 55:
+        raise ValueError("Hisoblash uchun tarixiy nuqtalar yetarli emas")
+    logger.info("CoinGecko history fetched for %s (%s)", symbol, interval)
+    return rows
 
 def ema(values, period):
     if len(values) < period: return None
@@ -118,13 +135,13 @@ def macd(values):
 def fmt(x): return "N/A" if x is None else f"{x:,.6g}"
 
 def analyze_timeframe(symbol, interval, label):
-    rows = get_klines(symbol, interval)[:-1]  # use closed candles only
+    rows = get_klines(symbol, interval)[:-1]  # omit newest possibly incomplete sample
     closes = [float(x[4]) for x in rows]
     highs, lows = [float(x[2]) for x in rows], [float(x[3]) for x in rows]
     volumes = [float(x[5]) for x in rows]
     last, e20, e50, r = closes[-1], ema(closes, 20), ema(closes, 50), rsi(closes)
     ml, ms, mh = macd(closes)
-    support, resistance = min(lows[-20:]), max(highs[-20:])
+    recent_low, recent_high = min(lows[-20:]), max(highs[-20:])
     avgvol = sum(volumes[-21:-1]) / max(1, len(volumes[-21:-1]))
     vr = volumes[-1] / avgvol if avgvol else 0
     if e20 is not None and e50 is not None and last > e20 > e50: trend = "Ko'tarilish yo'nalishi"
@@ -134,11 +151,11 @@ def analyze_timeframe(symbol, interval, label):
     elif last > e20 > e50 and mh > 0 and 45 <= r <= 68: status = "Shartlar shakllanmoqda (faqat kuzatuv)"
     elif last < e50 or r >= 75 or r <= 25: status = "Ehtiyotkor kuzatish"
     else: status = "Kuzatish"
-    text = (f"{label} ({interval}):\n• Oxirgi yopilgan sham: {fmt(last)}\n• Trend: {trend}\n"
+    text = (f"{label} ({interval}):\n• Oxirgi tarixiy narx nuqtasi (USD): {fmt(last)}\n• Trend: {trend}\n"
             f"• EMA20: {fmt(e20)} | EMA50: {fmt(e50)}\n• RSI14: {fmt(r)}\n"
             f"• MACD: {fmt(ml)} | Signal: {fmt(ms)} | Histogram: {fmt(mh)}\n"
-            f"• Taxminiy support (20 sham): {fmt(support)}\n"
-            f"• Taxminiy resistance (20 sham): {fmt(resistance)}\n"
+            f"• Oxirgi 20 nuqtadagi tarixiy narx oralig‘i (USD): {fmt(recent_low)} – {fmt(recent_high)}\n"
+            f""
             f"• Hajm / oldingi 20 sham o'rtachasi: {vr:.2f}x\n• Holat: {status}")
     return {"status": status, "details": text}
 
@@ -257,7 +274,7 @@ def main():
         ("unsubscribe", unsubscribe_command)
     ]: app.add_handler(CommandHandler(command, handler))
     if app.job_queue:
-        app.job_queue.run_repeating(monitor_market, interval=600, first=60, name="market-monitor")
+        app.job_queue.run_repeating(monitor_market, interval=7200, first=60, name="market-monitor")
         app.job_queue.run_daily(daily_report, time=time(8, 0, tzinfo=TASHKENT), name="daily-report")
     else: logger.error("JobQueue unavailable; scheduled reports disabled")
     port = int(os.getenv("PORT", "10000"))
