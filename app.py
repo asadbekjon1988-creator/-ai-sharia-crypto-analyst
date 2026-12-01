@@ -2,6 +2,7 @@ from datetime import datetime, time, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from zoneinfo import ZoneInfo
+from time import monotonic
 import asyncio
 import json, logging, os, re, threading
 import requests
@@ -18,9 +19,38 @@ COIN_IDS = {
     "DOGEUSDT": "dogecoin", "AVAXUSDT": "avalanche-2"
 }
 WATCHLIST_FILE = Path(__file__).with_name("market_watchlist.json")
-SUBSCRIBERS_FILE = Path(__file__).with_name("subscribers.json")
 SYMBOL_RE = re.compile(r"^[A-Z0-9]{5,20}$")
 TASHKENT = ZoneInfo("Asia/Tashkent")
+PRICE_CACHE_SECONDS = 600
+OHLC_CACHE_SECONDS = 3600
+
+OWNER_CHAT_ID = int(os.getenv("OWNER_CHAT_ID", "0"))
+if not OWNER_CHAT_ID:
+    raise RuntimeError("OWNER_CHAT_ID environment variable is required")
+
+_cache = {}
+_cache_lock = threading.Lock()
+
+def cached_get(key, ttl, fetch):
+    """Natijani ttl soniyagacha saqlaydi. Xato bo'lsa hech narsa saqlanmaydi."""
+    now = monotonic()
+    with _cache_lock:
+        hit = _cache.get(key)
+        if hit and now - hit[0] < ttl:
+            return hit[1]
+    value = fetch()
+    with _cache_lock:
+        _cache[key] = (monotonic(), value)
+    return value
+
+def owner_only(handler):
+    async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        chat = update.effective_chat
+        if not chat or chat.id != OWNER_CHAT_ID:
+            logger.warning("Rejected command from unknown chat %s", chat.id if chat else None)
+            return
+        return await handler(update, context)
+    return wrapper
 
 def load_allowlist():
     """Foydalanuvchi kiritgan ta'limiy kuzatuv juftliklarini yuklaydi.
@@ -44,34 +74,42 @@ def load_allowlist():
         logger.error("Watchlist load failed: %s", exc)
         return {}
 
-def load_subscribers():
-    try:
-        return set(int(x) for x in json.loads(SUBSCRIBERS_FILE.read_text()).get("chat_ids", []))
-    except (OSError, json.JSONDecodeError, TypeError, ValueError):
-        return set()
-
-def save_subscribers(ids):
-    SUBSCRIBERS_FILE.write_text(json.dumps({"chat_ids": sorted(ids)}, indent=2), encoding="utf-8")
-
 def _coingecko_headers():
     api_key = os.getenv('COINGECKO_API_KEY')
     if not api_key:
         raise RuntimeError('COINGECKO_API_KEY Render Environment da topilmadi')
     return {'x-cg-demo-api-key': api_key}
 
-def get_spot_price(symbol):
-    coin_id = COIN_IDS.get(symbol.upper())
-    if not coin_id: raise ValueError('CoinGecko xaritasida aktiv topilmadi')
-    response = requests.get(f'{COINGECKO_BASE}/simple/price',
-        params={'ids': coin_id, 'vs_currencies': 'usd', 'include_last_updated_at': 'true'},
-        headers=_coingecko_headers(), timeout=20)
+def _fetch_spot(coin_id):
+    response = requests.get(
+        f"{COINGECKO_BASE}/simple/price",
+        params={"ids": coin_id, "vs_currencies": "usd", "include_last_updated_at": "true"},
+        headers=_coingecko_headers(), timeout=20,
+    )
     response.raise_for_status()
     item = response.json().get(coin_id, {})
-    price, updated = item.get('usd'), item.get('last_updated_at')
+    price, updated = item.get("usd"), item.get("last_updated_at")
     if not isinstance(price, (int, float)) or not isinstance(updated, (int, float)):
-        raise ValueError('CoinGecko narx yoki yangilanish vaqtini qaytarmadi')
+        raise ValueError("CoinGecko narx yoki yangilanish vaqtini qaytarmadi")
+    return float(price), int(updated)
+
+def get_spot_price(symbol):
+    symbol = symbol.upper()
+    coin_id = COIN_IDS.get(symbol)
+    if not coin_id:
+        raise ValueError("CoinGecko xaritasida aktiv topilmadi")
+    price, updated = cached_get(("price", symbol), PRICE_CACHE_SECONDS, lambda: _fetch_spot(coin_id))
     age = max(0, int(datetime.now(timezone.utc).timestamp() - updated))
-    return float(price), int(updated), age
+    return price, updated, age
+
+def _fetch_ohlc_raw(coin_id, days):
+    response = requests.get(
+        f"{COINGECKO_BASE}/coins/{coin_id}/ohlc",
+        params={"vs_currency": "usd", "days": days},
+        headers=_coingecko_headers(), timeout=20,
+    )
+    response.raise_for_status()
+    return response.json()
 
 def get_klines(symbol, interval, limit=120):
     coin_id = COIN_IDS.get(symbol.upper())
@@ -82,10 +120,10 @@ def get_klines(symbol, interval, limit=120):
         # CoinGecko Demo OHLC: 31 kundan katta davrlar 4 kunlik sham qaytaradi.
         days, candle_ms, max_age_ms = '365', 4 * 24 * 60 * 60 * 1000, 5 * 24 * 60 * 60 * 1000
     else: raise ValueError('Qo‘llab-quvvatlanmaydigan vaqt oralig‘i')
-    response = requests.get(f'{COINGECKO_BASE}/coins/{coin_id}/ohlc',
-        params={'vs_currency': 'usd', 'days': days}, headers=_coingecko_headers(), timeout=20)
-    response.raise_for_status()
-    raw = response.json()
+    raw = cached_get(
+        ("ohlc", symbol.upper(), interval), OHLC_CACHE_SECONDS,
+        lambda: _fetch_ohlc_raw(coin_id, days),
+    )
     if not isinstance(raw, list): raise ValueError('CoinGecko OHLC javobi noto‘g‘ri formatda')
     now = int(datetime.now(timezone.utc).timestamp() * 1000)
     candles = []
@@ -222,16 +260,24 @@ def analyze(symbol):
         'Indikatorlar va tarixiy zonalar xato bo‘lishi mumkin. Bu moliyaviy maslahat, fatvo yoki shaxsiy savdo ko‘rsatmasi emas.'
     )
     return report, {'short': short, 'medium': medium}
+@owner_only
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("Assalomu alaykum! AI Sharia Crypto Analyst. Bot spot bozorini ta'limiy tahlil qiladi, savdo bajarmaydi. /help")
 
+@owner_only
+@owner_only
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("/list — ta'limiy kuzatuv ro'yxati\n/check BTCUSDT — indikatorlarni ko'rish\n/scan — kuzatuv ro'yxatini ko'rish\n/learn — indikator va risk qo'llanmasi\n/subscribe — xabarlarga obuna\n/unsubscribe — obunani to'xtatish\n/help — yordam")
+    await update.message.reply_text(
+        "/list — ta'limiy kuzatuv ro'yxati\n/check BTCUSDT — indikatorlarni ko'rish\n"
+        "/scan — kuzatuv ro'yxatini ko'rish\n/learn — indikator va risk qo'llanmasi\n/help — yordam"
+    )
 
+@owner_only
 async def list_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     items = sorted(load_allowlist())
     await update.message.reply_text("Kuzatuv ro'yxati bo'sh." if not items else "Ta'limiy kuzatuv juftliklari (shariat tasdig'i emas): " + ", ".join(items))
 
+@owner_only
 async def check_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
         await update.message.reply_text("Foydalanish: /check BTCUSDT"); return
@@ -250,6 +296,7 @@ async def check_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logger.exception("Analysis failed for %s", symbol)
         await update.message.reply_text("Tahlilni hisoblashda xatolik yuz berdi.")
 
+@owner_only
 async def scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     symbols = sorted(load_allowlist())
     if not symbols:
@@ -263,6 +310,7 @@ async def scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             logger.exception("Scan analysis failed for %s", symbol)
             await update.message.reply_text(f"{symbol}: ma'lumot olinmadi yoki tahlil xatosi.")
 
+@owner_only
 async def learn_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "📘 Qisqa qo'llanma\n• RSI — narx harakati tezligini o'lchaydi; yakka holda qaror bermaydi.\n"
@@ -273,14 +321,6 @@ async def learn_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Bot shaxsiy kirish narxi, stop-loss, take-profit yoki savdo miqdorini tavsiya qilmaydi."
     )
 
-async def subscribe_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    ids = load_subscribers(); ids.add(update.effective_chat.id); save_subscribers(ids)
-    await update.message.reply_text("Obuna yoqildi. Kuzatuv ro'yxatidagi juftliklar bo'yicha ta'limiy hisobotlar yuboriladi.")
-
-async def unsubscribe_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    ids = load_subscribers(); ids.discard(update.effective_chat.id); save_subscribers(ids)
-    await update.message.reply_text("Xabar obunasi to'xtatildi.")
-
 async def monitor_market(context: ContextTypes.DEFAULT_TYPE):
     old_states = context.application.bot_data.setdefault("last_status", {})
     for symbol in sorted(load_allowlist())[:10]:
@@ -290,22 +330,30 @@ async def monitor_market(context: ContextTypes.DEFAULT_TYPE):
             old = old_states.get(symbol); old_states[symbol] = state
             if old is not None and old != state:
                 msg = f"🔔 {symbol}: 4 soatlik kuzatuv holati o'zgardi: {old} → {state}. Bu savdo signali emas; /check {symbol}"
-                for chat_id in load_subscribers():
-                    try: await context.bot.send_message(chat_id=chat_id, text=msg)
-                    except Exception: logger.warning("Status alert delivery failed")
+                try:
+                    await context.bot.send_message(chat_id=OWNER_CHAT_ID, text=msg)
+                except Exception:
+                    logger.warning("Status alert delivery failed")
         except (requests.RequestException, ValueError, KeyError, IndexError):
             logger.exception("Monitor could not analyze %s", symbol)
 
 async def daily_report(context: ContextTypes.DEFAULT_TYPE):
     symbols = sorted(load_allowlist())
-    if not symbols: return
-    for chat_id in load_subscribers():
-        try:
-            await context.bot.send_message(chat_id=chat_id, text="☀️ Kunlik bozor kuzatuvi. Bu hisobot savdo tavsiyasi emas.")
-            for symbol in symbols[:10]:
+    if not symbols:
+        return
+    try:
+        await context.bot.send_message(
+            chat_id=OWNER_CHAT_ID,
+            text="☀️ Kunlik bozor kuzatuvi. Bu hisobot savdo tavsiyasi emas.",
+        )
+        for symbol in symbols[:10]:
+            try:
                 report, _ = await asyncio.to_thread(analyze, symbol)
-                await context.bot.send_message(chat_id=chat_id, text=report)
-        except Exception: logger.warning("Daily report delivery failed")
+                await context.bot.send_message(chat_id=OWNER_CHAT_ID, text=report)
+            except (requests.RequestException, ValueError, KeyError, IndexError):
+                logger.exception("Daily report failed for %s", symbol)
+    except Exception:
+        logger.warning("Daily report delivery failed")
 
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -319,8 +367,7 @@ def main():
     app = Application.builder().token(token).build()
     for command, handler in [
         ("start", start), ("help", help_command), ("list", list_command), ("check", check_command),
-        ("scan", scan_command), ("learn", learn_command), ("subscribe", subscribe_command),
-        ("unsubscribe", unsubscribe_command)
+        ("scan", scan_command), ("learn", learn_command),
     ]: app.add_handler(CommandHandler(command, handler))
     if app.job_queue:
         app.job_queue.run_repeating(monitor_market, interval=600, first=60, name="market-monitor")
