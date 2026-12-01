@@ -6,6 +6,7 @@ from time import monotonic
 import asyncio
 import json, logging, os, re, threading
 import requests
+import psycopg
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes
 
@@ -27,6 +28,9 @@ OHLC_CACHE_SECONDS = 3600
 OWNER_CHAT_ID = int(os.getenv("OWNER_CHAT_ID", "0"))
 if not OWNER_CHAT_ID:
     raise RuntimeError("OWNER_CHAT_ID environment variable is required")
+DATABASE_URL = os.getenv("DATABASE_URL")
+if not DATABASE_URL:
+    raise RuntimeError("DATABASE_URL environment variable is required")
 
 _cache = {}
 _cache_lock = threading.Lock()
@@ -52,36 +56,90 @@ def owner_only(handler):
         return await handler(update, context)
     return wrapper
 
-def load_allowlist():
-    """Foydalanuvchi kiritgan ta'limiy kuzatuv juftliklarini yuklaydi.
-    Bu ro'yxat shariatga muvofiqlik tasdig'i hisoblanmaydi.
-    """
+# ---------- PostgreSQL ----------
+
+def db():
+    return psycopg.connect(DATABASE_URL, autocommit=True)
+
+def load_seed_watchlist():
     try:
         data = json.loads(WATCHLIST_FILE.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            return {}
-        symbols = data.get("symbols", [])
-        if not isinstance(symbols, list):
-            return {}
-        valid = set()
-        for item in symbols:
-            if isinstance(item, str):
-                symbol = item.upper()
-                if SYMBOL_RE.fullmatch(symbol):
-                    valid.add(symbol)
-        return {symbol: {"symbol": symbol} for symbol in valid}
+        symbols = data.get("symbols", []) if isinstance(data, dict) else []
+        return sorted({item.upper() for item in symbols if isinstance(item, str) and item.upper() in COIN_IDS})
     except (OSError, json.JSONDecodeError, TypeError) as exc:
-        logger.error("Watchlist load failed: %s", exc)
+        logger.error("Seed watchlist load failed: %s", exc)
+        return []
+
+def init_db():
+    with db() as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS watchlist (symbol TEXT PRIMARY KEY)")
+        conn.execute("""CREATE TABLE IF NOT EXISTS alerts (
+            id SERIAL PRIMARY KEY, symbol TEXT NOT NULL,
+            target DOUBLE PRECISION NOT NULL CHECK (target > 0),
+            direction TEXT NOT NULL CHECK (direction IN ('above', 'below')),
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now())""")
+        conn.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        if conn.execute("SELECT COUNT(*) FROM watchlist").fetchone()[0] == 0:
+            for symbol in load_seed_watchlist():
+                conn.execute("INSERT INTO watchlist (symbol) VALUES (%s) ON CONFLICT DO NOTHING", (symbol,))
+
+def get_watchlist():
+    with db() as conn:
+        rows = conn.execute("SELECT symbol FROM watchlist ORDER BY symbol").fetchall()
+    return [row[0] for row in rows]
+
+def add_watchlist(symbol):
+    with db() as conn:
+        conn.execute("INSERT INTO watchlist (symbol) VALUES (%s) ON CONFLICT DO NOTHING", (symbol,))
+
+def remove_watchlist(symbol):
+    with db() as conn:
+        cur = conn.execute("DELETE FROM watchlist WHERE symbol = %s", (symbol,))
+        return cur.rowcount > 0
+
+def add_alert(symbol, target, direction):
+    with db() as conn:
+        row = conn.execute(
+            "INSERT INTO alerts (symbol, target, direction) VALUES (%s, %s, %s) RETURNING id",
+            (symbol, target, direction)).fetchone()
+    return row[0]
+
+def list_alerts():
+    with db() as conn:
+        rows = conn.execute("SELECT id, symbol, target, direction FROM alerts ORDER BY id").fetchall()
+    return [{"id": r[0], "symbol": r[1], "target": r[2], "direction": r[3]} for r in rows]
+
+def delete_alert(alert_id):
+    with db() as conn:
+        cur = conn.execute("DELETE FROM alerts WHERE id = %s", (alert_id,))
+        return cur.rowcount > 0
+
+def get_setting(key, default):
+    with db() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key = %s", (key,)).fetchone()
+    return row[0] if row else default
+
+def set_setting(key, value):
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (%s, %s) "
+            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value", (key, value))
+
+def load_allowlist():
+    """Legacy seed-file reader; runtime watchlist is in PostgreSQL."""
+    try:
+        data = json.loads(WATCHLIST_FILE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict): return {}
+        symbols = data.get("symbols", [])
+        if not isinstance(symbols, list): return {}
+        valid = {x.upper() for x in symbols if isinstance(x, str) and x.upper() in COIN_IDS}
+        return {x: {"symbol": x} for x in valid}
+    except (OSError, json.JSONDecodeError, TypeError) as exc:
+        logger.error("Seed watchlist load failed: %s", exc)
         return {}
 
 def load_watchlist():
-    """Kuzatuv ro'yxatidagi aktiv belgilarini ro'yxat ko'rinishida qaytaradi."""
-    return sorted(load_allowlist())
-
-def save_watchlist(symbols):
-    WATCHLIST_FILE.write_text(
-        json.dumps({"symbols": sorted(set(symbols))}, indent=2), encoding="utf-8"
-    )
+    return get_watchlist()
 
 def _coingecko_headers():
     api_key = os.getenv('COINGECKO_API_KEY')
@@ -250,7 +308,7 @@ def analyze_timeframe(symbol, interval, label):
     return {'status': status, 'details': details}
 def analyze(symbol):
     symbol = symbol.upper()
-    allowed = load_allowlist()
+    allowed = get_watchlist()
     if symbol not in allowed:
         return (f'{symbol} ta’limiy kuzatuv ro‘yxatida yo‘q. Bu ro‘yxat shariatga muvofiqlikni tasdiqlamaydi.'), None
     spot, updated, age = get_spot_price(symbol)
@@ -276,76 +334,111 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 @owner_only
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "/list — ta'limiy kuzatuv ro'yxati\n/check BTCUSDT — indikatorlarni ko'rish\n"
-        "/scan — kuzatuv ro'yxatini tahlil qilish\n/learn — indikator va risk qo'llanmasi\n"
-        "/add ETHUSDT — juftlik qo'shish\n/remove DOGEUSDT — juftlikni olib tashlash\n"
-        "/alert BTCUSDT 60000 — narx ogohlantirishi\n/help — yordam"
+        "/list — kuzatuv ro'yxati\n"
+        "/add ETHUSDT — ro'yxatga qo'shish\n"
+        "/remove DOGEUSDT — ro'yxatdan olib tashlash\n"
+        "/check BTCUSDT — bitta juftlik hisoboti\n"
+        "/scan — ro'yxatdagi barcha juftliklar\n"
+        "/alert BTCUSDT 60000 [above|below] — narx ogohlantirishi\n"
+        "/alerts — faol ogohlantirishlar\n"
+        "/cancel 2 — ogohlantirishni bekor qilish\n"
+        "/time 09:30 — kunlik hisobot vaqtini belgilash\n"
+        "/learn — indikatorlar haqida qisqa qo'llanma\n"
+        "/help — yordam"
     )
 
 @owner_only
 async def add_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
-        await update.message.reply_text("Foydalanish: /add ETHUSDT")
-        return
+        await update.message.reply_text("Foydalanish: /add ETHUSDT"); return
     symbol = context.args[0].upper()
     if symbol not in COIN_IDS:
-        await update.message.reply_text("Qo'llab-quvvatlanadigan juftliklar: " + ", ".join(COIN_IDS))
-        return
-    items = load_watchlist()
-    if symbol in items:
-        await update.message.reply_text(f"{symbol} allaqachon ro'yxatda.")
-        return
-    save_watchlist(items + [symbol])
-    await update.message.reply_text(f"{symbol} ro'yxatga qo'shildi.")
+        await update.message.reply_text("Qo'llab-quvvatlanadigan juftliklar: " + ", ".join(COIN_IDS)); return
+    if symbol in get_watchlist():
+        await update.message.reply_text(f"{symbol} allaqachon ro'yxatda."); return
+    add_watchlist(symbol)
+    await update.message.reply_text(f"{symbol} PostgreSQL ro'yxatiga qo'shildi.")
 
 @owner_only
 async def remove_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
-        await update.message.reply_text("Foydalanish: /remove DOGEUSDT")
-        return
+        await update.message.reply_text("Foydalanish: /remove DOGEUSDT"); return
     symbol = context.args[0].upper()
-    items = load_watchlist()
-    if symbol not in items:
+    if remove_watchlist(symbol):
+        await update.message.reply_text(f"{symbol} PostgreSQL ro'yxatidan olib tashlandi.")
+    else:
         await update.message.reply_text(f"{symbol} ro'yxatda yo'q.")
-        return
-    save_watchlist([item for item in items if item != symbol])
-    await update.message.reply_text(f"{symbol} ro'yxatdan olib tashlandi.")
 
 @owner_only
 async def alert_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if len(context.args) != 2:
-        await update.message.reply_text("Foydalanish: /alert BTCUSDT 60000")
-        return
+    if len(context.args) not in (2, 3):
+        await update.message.reply_text("Foydalanish: /alert BTCUSDT 60000 [above|below]"); return
     symbol = context.args[0].upper()
     if symbol not in COIN_IDS:
-        await update.message.reply_text("Bu juftlik qo'llab-quvvatlanmaydi.")
-        return
+        await update.message.reply_text("Bu juftlik qo'llab-quvvatlanmaydi."); return
     try:
         target = float(context.args[1].replace(",", ""))
     except ValueError:
-        await update.message.reply_text("Narx noto'g'ri. Masalan: /alert BTCUSDT 60000")
-        return
+        await update.message.reply_text("Narx noto'g'ri. Masalan: /alert BTCUSDT 60000"); return
     if not (target > 0 and target < float("inf")):
-        await update.message.reply_text("Narx musbat va haqiqiy son bo'lishi kerak.")
-        return
+        await update.message.reply_text("Narx musbat va haqiqiy son bo'lishi kerak."); return
     try:
         price, _, _ = await asyncio.to_thread(get_spot_price, symbol)
     except (requests.RequestException, ValueError, RuntimeError):
-        await update.message.reply_text("Joriy narx olinmadi, ogohlantirish saqlanmadi.")
-        return
-    direction = "above" if target > price else "below"
-    alerts = context.application.bot_data.setdefault("alerts", [])
-    alerts.append({"symbol": symbol, "target": target, "direction": direction})
+        await update.message.reply_text("Joriy narx olinmadi, ogohlantirish saqlanmadi."); return
+    if len(context.args) == 3:
+        direction = context.args[2].lower()
+        if direction not in ("above", "below"):
+            await update.message.reply_text("Yo'nalish above yoki below bo'lishi kerak."); return
+    else:
+        direction = "above" if target > price else "below"
+    alert_id = add_alert(symbol, target, direction)
     side = "yuqoriga" if direction == "above" else "pastga"
     await update.message.reply_text(
-        f"Saqlandi: {symbol} ${target:,.6g} dan {side} o'tganda xabar beraman. "
-        "Bu savdo ko'rsatmasi emas."
+        f"Saqlandi (#{alert_id}): {symbol} ${target:,.6g} dan {side} o'tganda xabar beraman. "
+        "Ogohlantirish PostgreSQL'da saqlanadi; bu savdo ko'rsatmasi emas."
+    )
+
+@owner_only
+async def alerts_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    items = list_alerts()
+    if not items:
+        await update.message.reply_text("Faol ogohlantirish yo'q."); return
+    lines = [
+        f"#{a['id']}: {a['symbol']} ${a['target']:,.6g} {'yuqoriga' if a['direction'] == 'above' else 'pastga'}"
+        for a in items
+    ]
+    await update.message.reply_text("Faol ogohlantirishlar:\n" + "\n".join(lines))
+
+@owner_only
+async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args or not context.args[0].isdigit():
+        await update.message.reply_text("Foydalanish: /cancel 2"); return
+    alert_id = int(context.args[0])
+    if delete_alert(alert_id):
+        await update.message.reply_text(f"#{alert_id} ogohlantirish bekor qilindi.")
+    else:
+        await update.message.reply_text(f"#{alert_id} faol ogohlantirish topilmadi.")
+
+@owner_only
+async def time_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args or not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", context.args[0]):
+        current = get_setting("daily_report_time", "08:00")
+        await update.message.reply_text(f"Hozirgi kunlik hisobot vaqti: {current} (Toshkent). O'zgartirish: /time 09:30")
+        return
+    set_setting("daily_report_time", context.args[0])
+    await update.message.reply_text(
+        f"Kunlik hisobot vaqti {context.args[0]} (Toshkent) qilib saqlandi. "
+        "Yangi vaqt bot qayta ishga tushganda qo'llanadi."
     )
 
 @owner_only
 async def list_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    items = sorted(load_allowlist())
-    await update.message.reply_text("Kuzatuv ro'yxati bo'sh." if not items else "Ta'limiy kuzatuv juftliklari (shariat tasdig'i emas): " + ", ".join(items))
+    items = get_watchlist()
+    await update.message.reply_text(
+        "Kuzatuv ro'yxati bo'sh." if not items
+        else "Ta'limiy kuzatuv juftliklari (shariat tasdig'i emas): " + ", ".join(items)
+    )
 
 @owner_only
 async def check_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -368,7 +461,7 @@ async def check_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @owner_only
 async def scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    symbols = sorted(load_allowlist())
+    symbols = get_watchlist()
     if not symbols:
         await update.message.reply_text("Allowlist bo'sh. Tekshirilgan aktiv yo'q."); return
     await update.message.reply_text(f"{len(symbols)} ta juftlik tekshirilmoqda...")
@@ -408,32 +501,25 @@ async def monitor_market(context: ContextTypes.DEFAULT_TYPE):
         except (requests.RequestException, ValueError, KeyError, IndexError):
             logger.exception("Monitor could not analyze %s", symbol)
 
-    alerts = context.application.bot_data.get("alerts", [])
-    remaining = []
-    for alert in alerts:
+    for alert in list_alerts():
         try:
             price, _, _ = await asyncio.to_thread(get_spot_price, alert["symbol"])
         except Exception:
             logger.exception("Price alert check failed for %s", alert.get("symbol"))
-            remaining.append(alert)
             continue
-        hit = (
-            price >= alert["target"]
-            if alert["direction"] == "above"
-            else price <= alert["target"]
-        )
+        hit = price >= alert["target"] if alert["direction"] == "above" else price <= alert["target"]
         if hit:
-            await context.bot.send_message(
-                chat_id=OWNER_CHAT_ID,
-                text=(
-                    f"🔔 {alert['symbol']} narxi ${price:,.6g} ga yetdi "
-                    f"(belgilangan: ${alert['target']:,.6g}). Bu savdo signali emas."
-                ),
-            )
-        else:
-            remaining.append(alert)
-    context.application.bot_data["alerts"] = remaining
-
+            try:
+                await context.bot.send_message(
+                    chat_id=OWNER_CHAT_ID,
+                    text=(
+                        f"🔔 {alert['symbol']} narxi ${price:,.6g} ga yetdi "
+                        f"(belgilangan: ${alert['target']:,.6g}). Bu savdo signali emas."
+                    ),
+                )
+                delete_alert(alert["id"])
+            except Exception:
+                logger.exception("Alert #%s delivery failed; kept in database", alert["id"])
 async def daily_report(context: ContextTypes.DEFAULT_TYPE):
     symbols = sorted(load_allowlist())
     if not symbols:
@@ -459,6 +545,7 @@ class HealthHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args): return
 
 def main():
+    init_db()
     token = os.getenv("BOT_TOKEN")
     if not token: raise RuntimeError("BOT_TOKEN environment variable is required")
     app = Application.builder().token(token).build()
@@ -466,10 +553,15 @@ def main():
         ("start", start), ("help", help_command), ("list", list_command), ("check", check_command),
         ("scan", scan_command), ("learn", learn_command),
         ("add", add_command), ("remove", remove_command), ("alert", alert_command),
+        ("alerts", alerts_command), ("cancel", cancel_command), ("time", time_command),
     ]: app.add_handler(CommandHandler(command, handler))
     if app.job_queue:
         app.job_queue.run_repeating(monitor_market, interval=600, first=60, name="market-monitor")
-        app.job_queue.run_daily(daily_report, time=time(8, 0, tzinfo=TASHKENT), name="daily-report")
+        daily_hhmm = get_setting("daily_report_time", "08:00")
+        daily_hour, daily_minute = map(int, daily_hhmm.split(":"))
+        app.job_queue.run_daily(
+            daily_report, time=time(daily_hour, daily_minute, tzinfo=TASHKENT), name="daily-report"
+        )
     else: logger.error("JobQueue unavailable; scheduled reports disabled")
     port = int(os.getenv("PORT", "10000"))
     server = HTTPServer(("0.0.0.0", port), HealthHandler)
