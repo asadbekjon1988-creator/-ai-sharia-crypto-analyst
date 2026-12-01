@@ -74,6 +74,15 @@ def load_allowlist():
         logger.error("Watchlist load failed: %s", exc)
         return {}
 
+def load_watchlist():
+    """Kuzatuv ro'yxatidagi aktiv belgilarini ro'yxat ko'rinishida qaytaradi."""
+    return sorted(load_allowlist())
+
+def save_watchlist(symbols):
+    WATCHLIST_FILE.write_text(
+        json.dumps({"symbols": sorted(set(symbols))}, indent=2), encoding="utf-8"
+    )
+
 def _coingecko_headers():
     api_key = os.getenv('COINGECKO_API_KEY')
     if not api_key:
@@ -268,7 +277,69 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "/list — ta'limiy kuzatuv ro'yxati\n/check BTCUSDT — indikatorlarni ko'rish\n"
-        "/scan — kuzatuv ro'yxatini ko'rish\n/learn — indikator va risk qo'llanmasi\n/help — yordam"
+        "/scan — kuzatuv ro'yxatini tahlil qilish\n/learn — indikator va risk qo'llanmasi\n"
+        "/add ETHUSDT — juftlik qo'shish\n/remove DOGEUSDT — juftlikni olib tashlash\n"
+        "/alert BTCUSDT 60000 — narx ogohlantirishi\n/help — yordam"
+    )
+
+@owner_only
+async def add_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.message.reply_text("Foydalanish: /add ETHUSDT")
+        return
+    symbol = context.args[0].upper()
+    if symbol not in COIN_IDS:
+        await update.message.reply_text("Qo'llab-quvvatlanadigan juftliklar: " + ", ".join(COIN_IDS))
+        return
+    items = load_watchlist()
+    if symbol in items:
+        await update.message.reply_text(f"{symbol} allaqachon ro'yxatda.")
+        return
+    save_watchlist(items + [symbol])
+    await update.message.reply_text(f"{symbol} ro'yxatga qo'shildi.")
+
+@owner_only
+async def remove_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.message.reply_text("Foydalanish: /remove DOGEUSDT")
+        return
+    symbol = context.args[0].upper()
+    items = load_watchlist()
+    if symbol not in items:
+        await update.message.reply_text(f"{symbol} ro'yxatda yo'q.")
+        return
+    save_watchlist([item for item in items if item != symbol])
+    await update.message.reply_text(f"{symbol} ro'yxatdan olib tashlandi.")
+
+@owner_only
+async def alert_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if len(context.args) != 2:
+        await update.message.reply_text("Foydalanish: /alert BTCUSDT 60000")
+        return
+    symbol = context.args[0].upper()
+    if symbol not in COIN_IDS:
+        await update.message.reply_text("Bu juftlik qo'llab-quvvatlanmaydi.")
+        return
+    try:
+        target = float(context.args[1].replace(",", ""))
+    except ValueError:
+        await update.message.reply_text("Narx noto'g'ri. Masalan: /alert BTCUSDT 60000")
+        return
+    if not (target > 0 and target < float("inf")):
+        await update.message.reply_text("Narx musbat va haqiqiy son bo'lishi kerak.")
+        return
+    try:
+        price, _, _ = await asyncio.to_thread(get_spot_price, symbol)
+    except (requests.RequestException, ValueError, RuntimeError):
+        await update.message.reply_text("Joriy narx olinmadi, ogohlantirish saqlanmadi.")
+        return
+    direction = "above" if target > price else "below"
+    alerts = context.application.bot_data.setdefault("alerts", [])
+    alerts.append({"symbol": symbol, "target": target, "direction": direction})
+    side = "yuqoriga" if direction == "above" else "pastga"
+    await update.message.reply_text(
+        f"Saqlandi: {symbol} ${target:,.6g} dan {side} o'tganda xabar beraman. "
+        "Bu savdo ko'rsatmasi emas."
     )
 
 @owner_only
@@ -322,19 +393,46 @@ async def learn_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def monitor_market(context: ContextTypes.DEFAULT_TYPE):
     old_states = context.application.bot_data.setdefault("last_status", {})
-    for symbol in sorted(load_allowlist())[:10]:
+    for symbol in load_watchlist()[:10]:
         try:
             _, data = await asyncio.to_thread(analyze, symbol)
             state = data["short"]["status"]
-            old = old_states.get(symbol); old_states[symbol] = state
+            old = old_states.get(symbol)
+            old_states[symbol] = state
             if old is not None and old != state:
-                msg = f"🔔 {symbol}: 4 soatlik kuzatuv holati o'zgardi: {old} → {state}. Bu savdo signali emas; /check {symbol}"
-                try:
-                    await context.bot.send_message(chat_id=OWNER_CHAT_ID, text=msg)
-                except Exception:
-                    logger.warning("Status alert delivery failed")
+                msg = (
+                    f"🔔 {symbol}: 4 soatlik kuzatuv holati o'zgardi: "
+                    f"{old} → {state}. Bu savdo signali emas; /check {symbol}"
+                )
+                await context.bot.send_message(chat_id=OWNER_CHAT_ID, text=msg)
         except (requests.RequestException, ValueError, KeyError, IndexError):
             logger.exception("Monitor could not analyze %s", symbol)
+
+    alerts = context.application.bot_data.get("alerts", [])
+    remaining = []
+    for alert in alerts:
+        try:
+            price, _, _ = await asyncio.to_thread(get_spot_price, alert["symbol"])
+        except Exception:
+            logger.exception("Price alert check failed for %s", alert.get("symbol"))
+            remaining.append(alert)
+            continue
+        hit = (
+            price >= alert["target"]
+            if alert["direction"] == "above"
+            else price <= alert["target"]
+        )
+        if hit:
+            await context.bot.send_message(
+                chat_id=OWNER_CHAT_ID,
+                text=(
+                    f"🔔 {alert['symbol']} narxi ${price:,.6g} ga yetdi "
+                    f"(belgilangan: ${alert['target']:,.6g}). Bu savdo signali emas."
+                ),
+            )
+        else:
+            remaining.append(alert)
+    context.application.bot_data["alerts"] = remaining
 
 async def daily_report(context: ContextTypes.DEFAULT_TYPE):
     symbols = sorted(load_allowlist())
@@ -367,6 +465,7 @@ def main():
     for command, handler in [
         ("start", start), ("help", help_command), ("list", list_command), ("check", check_command),
         ("scan", scan_command), ("learn", learn_command),
+        ("add", add_command), ("remove", remove_command), ("alert", alert_command),
     ]: app.add_handler(CommandHandler(command, handler))
     if app.job_queue:
         app.job_queue.run_repeating(monitor_market, interval=600, first=60, name="market-monitor")
