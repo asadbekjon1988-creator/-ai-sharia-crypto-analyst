@@ -521,7 +521,7 @@ async def monitor_market(context: ContextTypes.DEFAULT_TYPE):
             except Exception:
                 logger.exception("Alert #%s delivery failed; kept in database", alert["id"])
 async def daily_report(context: ContextTypes.DEFAULT_TYPE):
-    symbols = sorted(load_allowlist())
+    symbols = get_watchlist()
     if not symbols:
         return
     try:
