@@ -265,7 +265,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("Assalomu alaykum! AI Sharia Crypto Analyst. Bot spot bozorini ta'limiy tahlil qiladi, savdo bajarmaydi. /help")
 
 @owner_only
-@owner_only
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "/list — ta'limiy kuzatuv ro'yxati\n/check BTCUSDT — indikatorlarni ko'rish\n"
