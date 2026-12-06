@@ -315,7 +315,6 @@ def analyze_timeframe(symbol, interval, label):
         f'• RSI14: {fmt(r)}\n'
         f'• MACD: {fmt(ml)} | Signal: {fmt(ms)} | Histogram: {fmt(mh)}\n'
         f'• Oxirgi 20 shamdagi High/Low oralig‘i (USD): {fmt(recent_low)} – {fmt(recent_high)}\n'
-        '• Hajm: CoinGecko OHLC endpointida berilmaydi; hajm tahlili hisoblanmadi.\n'
         f'• Holat: {status}'
     )
     return {'status': status, 'details': details}
