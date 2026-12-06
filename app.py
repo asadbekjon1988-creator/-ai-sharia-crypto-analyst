@@ -79,6 +79,7 @@ def init_db():
             direction TEXT NOT NULL CHECK (direction IN ('above', 'below')),
             created_at TIMESTAMPTZ NOT NULL DEFAULT now())""")
         conn.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS journal (id SERIAL PRIMARY KEY, symbol TEXT, note TEXT NOT NULL CHECK (char_length(note) <= 1000), created_at TIMESTAMPTZ NOT NULL DEFAULT now())")
         if conn.execute("SELECT COUNT(*) FROM watchlist").fetchone()[0] == 0:
             for symbol in load_seed_watchlist():
                 conn.execute("INSERT INTO watchlist (symbol) VALUES (%s) ON CONFLICT DO NOTHING", (symbol,))
@@ -124,6 +125,18 @@ def set_setting(key, value):
         conn.execute(
             "INSERT INTO settings (key, value) VALUES (%s, %s) "
             "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value", (key, value))
+
+def add_journal(symbol, note):
+    with db() as conn:
+        row = conn.execute("INSERT INTO journal (symbol, note) VALUES (%s, %s) RETURNING id", (symbol, note)).fetchone()
+    return row[0]
+
+def list_journal(limit):
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT id, symbol, note, to_char(created_at AT TIME ZONE 'Asia/Tashkent', 'YYYY-MM-DD HH24:MI') "
+            "FROM journal ORDER BY id DESC LIMIT %s", (limit,)).fetchall()
+    return [{"id": r[0], "symbol": r[1], "note": r[2], "created_at": r[3]} for r in rows]
 
 def load_allowlist():
     """Legacy seed-file reader; runtime watchlist is in PostgreSQL."""
@@ -343,6 +356,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/alerts — faol ogohlantirishlar\n"
         "/cancel 2 — ogohlantirishni bekor qilish\n"
         "/time 09:30 — kunlik hisobot vaqtini belgilash\n"
+        "/data BTCUSDT — narx va manba ma'lumoti\n"
+        "/journal [SYMBOL] izoh — qaror jurnali (oxirgi 10 ta: /journal)\n"
         "/learn — indikatorlar haqida qisqa qo'llanma\n"
         "/help — yordam"
     )
@@ -489,6 +504,55 @@ async def learn_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Bot shaxsiy kirish narxi, stop-loss, take-profit yoki savdo miqdorini tavsiya qilmaydi."
     )
 
+@owner_only
+async def data_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.message.reply_text("Foydalanish: /data BTCUSDT"); return
+    symbol = context.args[0].upper()
+    if not SYMBOL_RE.fullmatch(symbol):
+        await update.message.reply_text("Juftlik belgisi noto'g'ri."); return
+    watchlist = await asyncio.to_thread(get_watchlist)
+    if symbol not in watchlist:
+        await update.message.reply_text(f"{symbol} kuzatuv ro'yxatida yo'q. Avval /add {symbol} ishlating."); return
+    try:
+        price, updated, age = await asyncio.to_thread(get_spot_price, symbol)
+    except requests.RequestException:
+        logger.exception("Price fetch failed for %s", symbol)
+        await update.message.reply_text("Narx ma'lumoti vaqtincha olinmadi. Texnik sabab logga yozildi."); return
+    except (ValueError, KeyError, RuntimeError):
+        logger.exception("Price data error for %s", symbol)
+        await update.message.reply_text("Narx ma'lumotini olishda xatolik yuz berdi."); return
+    updated_text = datetime.fromtimestamp(updated, tz=timezone.utc).astimezone(TASHKENT).strftime('%Y-%m-%d %H:%M:%S')
+    stale = "\n⚠️ Ma'lumot eskirgan bo'lishi mumkin." if age > 15 * 60 else ""
+    await update.message.reply_text(
+        f"📋 {symbol} — ma'lumot\n"
+        f"💵 CoinGecko narxi: ${fmt(price)}\n"
+        f"🕒 Manba vaqti (Toshkent): {updated_text}\n"
+        f"⌛ Ma'lumot yoshi: {age // 60} daqiqa {age % 60} soniya{stale}\n\n"
+        "Bu faqat narx ma'lumoti, tavsiya emas. Qarorni o'zingiz qabul qiling."
+    )
+
+@owner_only
+async def journal_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        entries = await asyncio.to_thread(list_journal, 10)
+        if not entries:
+            await update.message.reply_text("Jurnal bo'sh. Foydalanish: /journal BTCUSDT sizning izohingiz"); return
+        text = "\n".join(f"#{e['id']} {e['created_at']} {e['symbol'] or '-'}: {e['note']}" for e in entries)
+        await update.message.reply_text(text); return
+    first = context.args[0].upper()
+    if SYMBOL_RE.fullmatch(first):
+        symbol, note = first, " ".join(context.args[1:]).strip()
+    else:
+        symbol, note = None, " ".join(context.args).strip()
+    if not note:
+        await update.message.reply_text("Izoh kiriting: /journal BTCUSDT sizning izohingiz"); return
+    if len(note) > 1000:
+        await update.message.reply_text("Izoh 1000 belgidan oshmasin."); return
+    entry_id = await asyncio.to_thread(add_journal, symbol, note)
+    await update.message.reply_text(f"Saqlandi (#{entry_id}). Jurnalni ko'rish: /journal")
+
+
 async def monitor_market(context: ContextTypes.DEFAULT_TYPE):
     old_states = context.application.bot_data.setdefault("last_status", {})
     for symbol in load_watchlist()[:10]:
@@ -559,6 +623,7 @@ def main():
         ("scan", scan_command), ("learn", learn_command),
         ("add", add_command), ("remove", remove_command), ("alert", alert_command),
         ("alerts", alerts_command), ("cancel", cancel_command), ("time", time_command),
+        ("data", data_command), ("journal", journal_command),
     ]: app.add_handler(CommandHandler(command, handler))
     if app.job_queue:
         app.job_queue.run_repeating(monitor_market, interval=600, first=60, name="market-monitor")
