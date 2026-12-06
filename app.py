@@ -319,6 +319,95 @@ def analyze_timeframe(symbol, interval, label):
         f'• Holat: {status}'
     )
     return {'status': status, 'details': details}
+OKX_BASE = "https://www.okx.com/api/v5"
+
+def okx_symbol(symbol):
+    return symbol[:-4] + "-USDT" if symbol.endswith("USDT") and len(symbol) > 4 else None
+
+def _okx_get(path, params):
+    response = requests.get(OKX_BASE + path, params=params, timeout=15)
+    response.raise_for_status()
+    body = response.json()
+    if body.get("code") != "0":
+        raise ValueError("OKX javobi: " + str(body.get("msg")))
+    return body.get("data", [])
+
+def okx_volume_context(symbol, bar="4H"):
+    inst = okx_symbol(symbol)
+    rows = cached_get(("okx_candles", symbol, bar), PRICE_CACHE_SECONDS,
+                      lambda: _okx_get("/market/candles", {"instId": inst, "bar": bar, "limit": "41"}))
+    confirmed = [r for r in rows if len(r) > 8 and r[8] == "1"]  # newest first
+    if len(confirmed) < 21:
+        raise ValueError("OKX shamlari yetarli emas")
+    last = confirmed[0]
+    vol_last = float(last[7])
+    avg = sum(float(r[7]) for r in confirmed[1:21]) / 20
+    ratio = vol_last / avg if avg else 0
+    move = "ko'tarildi" if float(last[4]) >= float(last[1]) else "tushdi"
+    return f"Hajm ({bar}): oxirgi yopilgan shamda narx {move}, hajm 20 shamlik o'rtachaning {ratio:.2f} barobari (${vol_last:,.0f})."
+
+def okx_derivatives_context(symbol):
+    swap = okx_symbol(symbol) + "-SWAP"
+    funding = cached_get(("okx_funding", symbol), PRICE_CACHE_SECONDS,
+                         lambda: _okx_get("/public/funding-rate", {"instId": swap}))
+    rate = float(funding[0]["fundingRate"]) * 100
+    oi = cached_get(("okx_oi", symbol), PRICE_CACHE_SECONDS,
+                    lambda: _okx_get("/public/open-interest", {"instType": "SWAP", "instId": swap}))
+    oi_usd = float(oi[0]["oiUsd"])
+    return (f"Funding rate (OKX SWAP): {rate:.4f}%, open interest: ${oi_usd:,.0f}. "
+            "Musbat funding long pozitsiyalar short tomonga to'lov qilishini, manfiysi aksini anglatadi. Bu kuzatuv ma'lumoti.")
+
+def okx_orderbook_context(symbol, depth=20):
+    inst = okx_symbol(symbol)
+    data = cached_get(("okx_book", symbol), 60,
+                      lambda: _okx_get("/market/books", {"instId": inst, "sz": str(depth)}))
+    book = data[0]
+    bid_q = sum(float(p) * float(q) for p, q, *_ in book["bids"])
+    ask_q = sum(float(p) * float(q) for p, q, *_ in book["asks"])
+    imb = (bid_q - ask_q) / (bid_q + ask_q) if (bid_q + ask_q) else 0
+    side = "xaridor tomoni kuchliroq" if imb > 0.1 else "sotuvchi tomoni kuchliroq" if imb < -0.1 else "muvozanatli"
+    return f"Order book ({depth} daraja, snapshot): {side} (imbalans {imb:+.0%}). Bu vaqtinchalik ko'rinish, barqaror signal emas."
+
+def support_resistance_context(symbol, last_price):
+    rows = get_klines(symbol, '4h')
+    highs = [float(r[2]) for r in rows]
+    lows = [float(r[3]) for r in rows]
+    w = 3
+    piv_lows, piv_highs = [], []
+    for i in range(w, len(rows) - w):
+        if lows[i] == min(lows[i - w:i + w + 1]): piv_lows.append(lows[i])
+        if highs[i] == max(highs[i - w:i + w + 1]): piv_highs.append(highs[i])
+    def cluster(levels):
+        groups = []
+        for p in sorted(levels):
+            if groups and abs(p - groups[-1][-1]) / groups[-1][-1] <= 0.01: groups[-1].append(p)
+            else: groups.append([p])
+        return [sum(g) / len(g) for g in groups]
+    sups = [z for z in cluster(piv_lows) if z < last_price]
+    ress = [z for z in cluster(piv_highs) if z > last_price]
+    parts = []
+    if sups: parts.append(f"eng yaqin qo'llab-quvvatlash ~${max(sups):,.6g}")
+    if ress: parts.append(f"eng yaqin qarshilik ~${min(ress):,.6g}")
+    if not parts: return "Support/resistance (4 soatlik): aniq zona topilmadi."
+    return ("Support/resistance (4 soatlik, taxminiy): " + "; ".join(parts) +
+            ". Bu tarixiy narxlardan hisoblangan zonalar, kirish yoki stop-loss nuqtasi emas.")
+
+def build_extra_context(symbol, last_price):
+    checks = [
+        lambda: okx_volume_context(symbol),
+        lambda: okx_derivatives_context(symbol),
+        lambda: okx_orderbook_context(symbol),
+        lambda: support_resistance_context(symbol, last_price),
+    ]
+    out = []
+    for check in checks:
+        try:
+            out.append(check())
+        except Exception:
+            logger.exception("Extra context failed for %s", symbol)
+            out.append("Qo'shimcha ma'lumotning bir qismi vaqtincha olinmadi.")
+    return "\n".join(out)
+
 def analyze(symbol):
     symbol = symbol.upper()
     allowed = get_watchlist()
@@ -339,6 +428,9 @@ def analyze(symbol):
         'Ro‘yxat: foydalanuvchi kiritgan ta’limiy kuzatuv juftligi; shariatga muvofiqlik mustaqil tasdiqlanmagan.\n\n'
         'Indikatorlar va tarixiy zonalar xato bo‘lishi mumkin. Bu moliyaviy maslahat, fatvo yoki shaxsiy savdo ko‘rsatmasi emas.'
     )
+    extra = build_extra_context(symbol, spot)
+    marker = 'Ro\u2018yxat:'
+    report = report.replace(marker, '📎 Qo\'shimcha ma\'lumot (OKX, taxminiy):\n' + extra + '\n\n' + marker, 1)
     return report, {'short': short, 'medium': medium}
 @owner_only
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
