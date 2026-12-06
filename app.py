@@ -293,7 +293,7 @@ def analyze_timeframe(symbol, interval, label):
     elif e20 is not None and e50 is not None and last < e20 < e50: trend = 'Pasayish yo‘nalishi'
     else: trend = 'Aralash / yonlama'
     if r is None: status = 'Noaniq'
-    elif last > e20 and mh is not None and mh > 0 and 45 <= r <= 68: status = 'Ijobiy indikatorlar kuzatilmoqda'
+    elif last > e20 and mh is not None and mh > 0 and 45 <= r <= 68: status = 'Momentum belgilari kuzatilmoqda (tasdiqlanmagan)'
     elif (e50 is not None and last < e50) or r >= 75 or r <= 25: status = 'Ehtiyotkor kuzatish'
     else: status = 'Kuzatish'
     candle_start = datetime.fromtimestamp(
