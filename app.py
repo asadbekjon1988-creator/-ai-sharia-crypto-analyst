@@ -480,7 +480,12 @@ async def learn_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• MACD — EMA farqlari orqali momentumni ko'rsatadi.\n• EMA20/EMA50 — trendni silliqlab ko'rsatadi.\n"
         "• Support/resistance — oldingi narxlardan hisoblangan taxminiy zonalar.\n"
         "• Limit order — belgilangan narx yoki qulayroq narxda bajarilishini so'raydi, ammo bajarilishi kafolatlanmaydi.\n"
-        "• Risk — narx o'zgarishi, likvidlik va ma'lumot xatolari ehtimoli.\n"
+        "• Risk — narx o'zgarishi, likvidlik va ma'lumot xatolari ehtimoli.\n\n"
+        "📘 Indikatorlar (qisqa)\n"
+        "• RSI (14): narx o'zgarishlarining tezligi va kuchini 0 dan 100 gacha o'lchaydi. 70 dan yuqori bo'lsa ortiqcha sotib olingan, 30 dan past bo'lsa ortiqcha sotilgan bo'lishi mumkin. Bu qat'iy signal emas: kuchli trendda RSI uzoq vaqt 70 dan yuqori turishi mumkin.\n\n"
+        "• MACD: ikki EMA (odatda 12 va 26) orasidagi farqni ko'rsatadi. MACD chizig'i signal chizig'ini yuqoridan kessa, momentum kuchayayotganiga belgi bo'lishi mumkin; pastdan kessa, susayayotganiga belgi bo'lishi mumkin.\n\n"
+        "• EMA20 / EMA50: so'nggi 20 va 50 davr narxlarining eksponensial o'rtacha qiymati. Qisqa EMA uzun EMA ustida bo'lsa, ko'tarilish trendiga, pastda bo'lsa pasayish trendiga ishora qilishi mumkin. Bu kesishuv ko'pincha kechikib signal beradi.\n\n"
+        "Muhim: ko'rsatkichlar o'tmish narx ma'lumotlariga asoslanadi va kelajakdagi harakatni kafolatlamaydi. Ularni boshqa omillar bilan birga, bitta manba sifatida ko'ring.\n\n"
         "Bot shaxsiy kirish narxi, stop-loss, take-profit yoki savdo miqdorini tavsiya qilmaydi."
     )
 
