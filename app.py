@@ -699,9 +699,21 @@ async def daily_report(context: ContextTypes.DEFAULT_TYPE):
         logger.warning("Daily report delivery failed")
 
 class HealthHandler(BaseHTTPRequestHandler):
+    def _send_health_response(self):
+        body = b"AI Sharia Crypto Analyst is running"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        return body
+
     def do_GET(self):
-        self.send_response(200); self.send_header("Content-Type", "text/plain; charset=utf-8")
-        self.end_headers(); self.wfile.write(b"AI Sharia Crypto Analyst is running")
+        body = self._send_health_response()
+        self.wfile.write(body)
+
+    def do_HEAD(self):
+        self._send_health_response()
+
     def log_message(self, format, *args): return
 
 def main():
