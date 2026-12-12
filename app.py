@@ -680,6 +680,8 @@ async def monitor_market(context: ContextTypes.DEFAULT_TYPE):
                 delete_alert(alert["id"])
             except Exception:
                 logger.exception("Alert #%s delivery failed; kept in database", alert["id"])
+
+
 def build_daily_market_digest():
     """Faktlarga asoslangan kunlik bozor xulosasi; LLM tavsiyasi yoki signal bermaydi."""
     lines = ["☀️ KUNLIK KRIPTO BOZOR XULOSASI (ta'limiy)"]
@@ -691,32 +693,42 @@ def build_daily_market_digest():
         )
         response.raise_for_status()
         prices = response.json()
+        if not isinstance(prices, dict):
+            raise ValueError("CoinGecko prices response is not an object")
         for coin_id, label in (("bitcoin", "BTC"), ("ethereum", "ETH")):
             item = prices.get(coin_id, {})
+            if not isinstance(item, dict):
+                lines.append(f"• {label}: ma'lumot formati noto'g'ri")
+                continue
             price, change = item.get("usd"), item.get("usd_24h_change")
             if price is not None:
                 delta = f" ({change:+.2f}% 24 soat)" if change is not None else ""
                 lines.append(f"• {label}: ${price:,.2f}{delta}")
             else:
                 lines.append(f"• {label}: ma'lumot mavjud emas")
-    except (requests.RequestException, ValueError, KeyError):
+    except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError):
         logger.exception("Daily digest prices unavailable")
         lines.append("• BTC/ETH narxlari vaqtincha olinmadi.")
 
     try:
         response = requests.get("https://api.alternative.me/fng/", params={"limit": 2}, timeout=15)
         response.raise_for_status()
-        rows = response.json().get("data", [])
-        if rows:
+        fng_body = response.json()
+        if not isinstance(fng_body, dict):
+            raise ValueError("Fear & Greed response is not an object")
+        rows = fng_body.get("data", [])
+        if not isinstance(rows, list):
+            raise ValueError("Fear & Greed data is not a list")
+        if rows and isinstance(rows[0], dict):
             today = rows[0]
-            yesterday = rows[1] if len(rows) > 1 else {}
+            yesterday = rows[1] if len(rows) > 1 and isinstance(rows[1], dict) else {}
             lines.append(
                 f"• Fear & Greed: {today.get('value', 'N/A')} ({today.get('value_classification', 'N/A')}); "
                 f"kecha: {yesterday.get('value', 'N/A')}"
             )
         else:
             lines.append("• Fear & Greed: ma'lumot mavjud emas")
-    except (requests.RequestException, ValueError, KeyError):
+    except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError):
         logger.exception("Daily digest Fear & Greed unavailable")
         lines.append("• Fear & Greed indeksi vaqtincha olinmadi.")
 
@@ -726,12 +738,18 @@ def build_daily_market_digest():
 
 
 async def daily_report(context: ContextTypes.DEFAULT_TYPE):
-    symbols = get_watchlist()
-    if not symbols:
-        return
     try:
         digest = await asyncio.to_thread(build_daily_market_digest)
         await context.bot.send_message(chat_id=OWNER_CHAT_ID, text=digest)
+    except Exception:
+        logger.exception("Daily market digest delivery failed")
+
+    symbols = get_watchlist()
+    if not symbols:
+        logger.info("Daily technical report skipped: watchlist is empty")
+        return
+
+    try:
         await context.bot.send_message(
             chat_id=OWNER_CHAT_ID,
             text="📊 Kuzatuv ro'yxatidagi aktivlar bo'yicha texnik xulosalar quyida. Bu hisobot savdo tavsiyasi emas.",
@@ -743,7 +761,7 @@ async def daily_report(context: ContextTypes.DEFAULT_TYPE):
             except (requests.RequestException, ValueError, KeyError, IndexError):
                 logger.exception("Daily report failed for %s", symbol)
     except Exception:
-        logger.warning("Daily report delivery failed")
+        logger.exception("Daily technical report delivery failed")
 
 class HealthHandler(BaseHTTPRequestHandler):
     def _send_health_response(self):
