@@ -281,14 +281,30 @@ def macd(values):
 
 def fmt(x): return "N/A" if x is None else f"{x:,.6g}"
 
+def get_okx_klines(symbol, interval, limit=100):
+    inst = okx_symbol(symbol)
+    bar_map = {'15m': '15m', '1h': '1H', '4h': '4H', '1d': '1D'}
+    bar = bar_map.get(interval)
+    if not inst or not bar: raise ValueError('OKX interval yoki juftlik noto‘g‘ri')
+    raw = cached_get(('okx_analysis_candles', symbol, bar), PRICE_CACHE_SECONDS,
+                     lambda: _okx_get('/market/candles', {'instId': inst, 'bar': bar, 'limit': str(limit)}))
+    confirmed = [row for row in raw if isinstance(row, list) and len(row) > 8 and row[8] == '1']
+    confirmed.sort(key=lambda row: int(row[0]))
+    candles = [[int(row[0]), float(row[1]), float(row[2]), float(row[3]), float(row[4]), float(row[7])] for row in confirmed]
+    if len(candles) < 55: raise ValueError(f'{interval} uchun OKX yopilgan shamlar yetarli emas: {len(candles)} ta')
+    return candles[-limit:]
+
 def analyze_timeframe(symbol, interval, label):
-    rows = get_klines(symbol, interval)
+    rows = get_okx_klines(symbol, interval)
     closes = [float(row[4]) for row in rows]
     highs, lows = [float(row[2]) for row in rows], [float(row[3]) for row in rows]
+    volumes = [float(row[5]) for row in rows]
     last = closes[-1]
     e20, e50, r = ema(closes, 20), ema(closes, 50), rsi(closes)
     ml, ms, mh = macd(closes)
     recent_low, recent_high = min(lows[-20:]), max(highs[-20:])
+    avg_volume = sum(volumes[-21:-1]) / 20
+    volume_ratio = volumes[-1] / avg_volume if avg_volume else 0
     if e20 is not None and e50 is not None and last > e20 > e50: trend = 'Ko‘tarilish yo‘nalishi'
     elif e20 is not None and e50 is not None and last < e20 < e50: trend = 'Pasayish yo‘nalishi'
     else: trend = 'Aralash / yonlama'
@@ -296,25 +312,37 @@ def analyze_timeframe(symbol, interval, label):
     elif last > e20 and mh is not None and mh > 0 and 45 <= r <= 68: status = 'Momentum belgilari kuzatilmoqda (tasdiqlanmagan)'
     elif (e50 is not None and last < e50) or r >= 75 or r <= 25: status = 'Ehtiyotkor kuzatish'
     else: status = 'Kuzatish'
-    candle_start = datetime.fromtimestamp(
-        rows[-1][0] / 1000, tz=timezone.utc
-    ).astimezone(TASHKENT)
-    candle_close = datetime.fromtimestamp(
-        (rows[-1][0] + (4 * 60 * 60 * 1000 if interval == '4h' else 4 * 24 * 60 * 60 * 1000)) / 1000,
-        tz=timezone.utc
-    ).astimezone(TASHKENT)
-    candle_start_label = candle_start.strftime('%Y-%m-%d %H:%M')
-    candle_close_label = candle_close.strftime('%Y-%m-%d %H:%M')
+    width_ms = {'15m': 900000, '1h': 3600000, '4h': 14400000, '1d': 86400000}[interval]
+    candle_start = datetime.fromtimestamp(rows[-1][0] / 1000, tz=timezone.utc).astimezone(TASHKENT)
+    candle_close = datetime.fromtimestamp((rows[-1][0] + width_ms) / 1000, tz=timezone.utc).astimezone(TASHKENT)
+    piv_lows, piv_highs = [], []
+    w = 2
+    for i in range(w, len(rows) - w):
+        if lows[i] == min(lows[i-w:i+w+1]): piv_lows.append(lows[i])
+        if highs[i] == max(highs[i-w:i+w+1]): piv_highs.append(highs[i])
+    def zones(levels):
+        groups = []
+        for price in sorted(levels):
+            if groups and abs(price - groups[-1][-1]) / groups[-1][-1] <= 0.01: groups[-1].append(price)
+            else: groups.append([price])
+        return [(sum(group) / len(group), len(group)) for group in groups]
+    support = [(z, n) for z, n in zones(piv_lows) if z < last]
+    resistance = [(z, n) for z, n in zones(piv_highs) if z > last]
+    nearest_support = max(support, key=lambda item: item[0]) if support else None
+    nearest_resistance = min(resistance, key=lambda item: item[0]) if resistance else None
+    support_text = (f'${nearest_support[0]:,.6g} ({(last-nearest_support[0])/last:.2%} pastda; {nearest_support[1]} teginish)' if nearest_support else 'topilmadi')
+    resistance_text = (f'${nearest_resistance[0]:,.6g} ({(nearest_resistance[0]-last)/last:.2%} yuqorida; {nearest_resistance[1]} teginish)' if nearest_resistance else 'topilmadi')
     details = (
-        f'{label} ({interval}):\n'
-        f'• Oxirgi yopilgan sham boshlangan vaqt (Toshkent): {candle_start_label}\n'
-        f'• Sham yopilgan vaqt (Toshkent): {candle_close_label}\n'
+        f'{label} ({interval}, OKX):\n'
+        f'• Oxirgi yopilgan sham vaqti (Toshkent): {candle_start.strftime("%Y-%m-%d %H:%M")} – {candle_close.strftime("%Y-%m-%d %H:%M")}\n'
         f'• Sham yopilish narxi (USD): {fmt(last)}\n'
-        f'• Trend: {trend}\n'
-        f'• EMA20: {fmt(e20)} | EMA50: {fmt(e50)}\n'
+        f'• Trend: {trend} | EMA20: {fmt(e20)} | EMA50: {fmt(e50)}\n'
         f'• RSI14: {fmt(r)}\n'
         f'• MACD: {fmt(ml)} | Signal: {fmt(ms)} | Histogram: {fmt(mh)}\n'
-        f'• Oxirgi 20 shamdagi High/Low oralig‘i (USD): {fmt(recent_low)} – {fmt(recent_high)}\n'
+        f'• Oxirgi 20 sham High/Low (USD): {fmt(recent_low)} – {fmt(recent_high)}\n'
+        f'• Quote hajm: oxirgi sham / 20 sham o‘rtachasi = {volume_ratio:.2f}x\n'
+        f'• Taxminiy support: {support_text}\n'
+        f'• Taxminiy resistance: {resistance_text}\n'
         f'• Holat: {status}'
     )
     return {'status': status, 'details': details}
@@ -416,21 +444,25 @@ def analyze(symbol):
     if age > 15 * 60: raise ValueError(f'CoinGecko joriy narx ma’lumoti eskirgan: {age // 60} daqiqa')
     updated_text = datetime.fromtimestamp(updated, tz=timezone.utc).astimezone(TASHKENT).strftime('%Y-%m-%d %H:%M:%S')
     age_text = f'{age // 60} daqiqa {age % 60} soniya'
-    short = analyze_timeframe(symbol, '4h', 'Qisqa muddat')
-    medium = analyze_timeframe(symbol, '4d', 'O‘rta muddat (4 kunlik shamlar)')
+    timeframes = [
+        analyze_timeframe(symbol, '15m', 'Juda qisqa muddat'),
+        analyze_timeframe(symbol, '1h', 'Qisqa muddat'),
+        analyze_timeframe(symbol, '4h', 'O‘rta muddat'),
+        analyze_timeframe(symbol, '1d', 'Kunlik yo‘nalish'),
+    ]
     report = (
         f'📊 {symbol} — spot bozorining ta’limiy kuzatuvi\n\n'
         f'💵 CoinGecko joriy narxi: ${fmt(spot)}\n'
         f'🕒 Manba yangilangan vaqt (Toshkent): {updated_text}\n'
         f'⌛ Ma’lumot yoshi: {age_text}\n\n'
-        f'{short["details"]}\n\n{medium["details"]}\n\n'
+        + '\\n\\n'.join(item['details'] for item in timeframes) + '\\n\\n'
         'Ro‘yxat: foydalanuvchi kiritgan ta’limiy kuzatuv juftligi; shariatga muvofiqlik mustaqil tasdiqlanmagan.\n\n'
         'Indikatorlar va tarixiy zonalar xato bo‘lishi mumkin. Bu moliyaviy maslahat, fatvo yoki shaxsiy savdo ko‘rsatmasi emas.'
     )
     extra = build_extra_context(symbol, spot)
     marker = 'Ro\u2018yxat:'
     report = report.replace(marker, '📎 Qo\'shimcha ma\'lumot (OKX, taxminiy):\n' + extra + '\n\n' + marker, 1)
-    return report, {'short': short, 'medium': medium}
+    return report, {'timeframes': timeframes}
 @owner_only
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("Assalomu alaykum! AI Sharia Crypto Analyst. Bot spot bozorini ta'limiy tahlil qiladi, savdo bajarmaydi. /help")
