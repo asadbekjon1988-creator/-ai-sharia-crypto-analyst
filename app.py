@@ -455,7 +455,7 @@ def analyze(symbol):
         f'💵 CoinGecko joriy narxi: ${fmt(spot)}\n'
         f'🕒 Manba yangilangan vaqt (Toshkent): {updated_text}\n'
         f'⌛ Ma’lumot yoshi: {age_text}\n\n'
-        + '\\n\\n'.join(item['details'] for item in timeframes) + '\\n\\n'
+        + '\n\n'.join(item['details'] for item in timeframes) + '\n\n'
         'Ro‘yxat: foydalanuvchi kiritgan ta’limiy kuzatuv juftligi; shariatga muvofiqlik mustaqil tasdiqlanmagan.\n\n'
         'Indikatorlar va tarixiy zonalar xato bo‘lishi mumkin. Bu moliyaviy maslahat, fatvo yoki shaxsiy savdo ko‘rsatmasi emas.'
     )
