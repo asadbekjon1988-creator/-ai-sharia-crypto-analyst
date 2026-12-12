@@ -1,4 +1,4 @@
-from datetime import datetime, time, timezone
+from datetime import datetime, time, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -294,6 +294,141 @@ def get_okx_klines(symbol, interval, limit=100):
     if len(candles) < 55: raise ValueError(f'{interval} uchun OKX yopilgan shamlar yetarli emas: {len(candles)} ta')
     return candles[-limit:]
 
+
+# ============================================================
+# MULTI-TIMEFRAME CONSENSUS — ta'limiy yo'nalish kelishuvi
+# ============================================================
+
+CONSENSUS_WEIGHTS = {"15m": 1, "1h": 2, "4h": 3, "1d": 4}
+STALE_LIMITS = {
+    "15m": timedelta(minutes=30),
+    "1h": timedelta(hours=2),
+    "4h": timedelta(hours=8),
+    "1d": timedelta(hours=36),
+}
+
+
+def calculate_timeframe_score(tf_data):
+    """Bitta timeframe uchun -5..+5 ball; yetishmagan qiymat xato qaytaradi."""
+    required = ("ema20", "ema50", "close", "macd_hist", "rsi", "volume_ratio")
+    for key in required:
+        if tf_data.get(key) is None:
+            return None, f"'{key}' yetishmaydi"
+
+    score = 0
+    score += 1 if tf_data["ema20"] > tf_data["ema50"] else -1
+    score += 1 if tf_data["close"] > tf_data["ema20"] else -1
+    score += 1 if tf_data["macd_hist"] > 0 else -1
+    score += 1 if tf_data["rsi"] > 50 else -1
+
+    volume_ratio = tf_data["volume_ratio"]
+    if volume_ratio >= 1.2:
+        score += 1
+    elif volume_ratio < 0.8:
+        score -= 1
+
+    return score, None
+
+
+def timeframe_state(score):
+    if score is None:
+        return "⚠️ Ma'lumot yo'q"
+    if score >= 3:
+        return "Ko'tarilish"
+    if score <= -3:
+        return "Pasayish"
+    return "Aralash / noaniq"
+
+
+def is_stale(tf, last_candle_close_utc):
+    """Yopilgan shamning UTC vaqti bo'yicha eskirishni tekshiradi."""
+    if tf not in STALE_LIMITS or last_candle_close_utc is None:
+        return True
+    if last_candle_close_utc.tzinfo is None:
+        return True
+    age = datetime.now(timezone.utc) - last_candle_close_utc.astimezone(timezone.utc)
+    return age > STALE_LIMITS[tf] or age < timedelta(minutes=-5)
+
+
+def consensus_label(normalized):
+    if normalized >= 25:
+        return "Kuchli ko'tarilish kelishuvi"
+    if normalized >= 10:
+        return "Ko'tarilish tomonga kelishuv"
+    if normalized > -10:
+        return "Aralash / noaniq"
+    if normalized > -25:
+        return "Pasayish tomonga kelishuv"
+    return "Kuchli pasayish kelishuvi"
+
+
+def calculate_consensus(timeframes_data):
+    """Faqat yangi va to'liq metrikali timeframe'larni hisobga oladi."""
+    details = {}
+    weighted_sum = 0
+    valid_weight_sum = 0
+    valid_count = 0
+
+    for tf, weight in CONSENSUS_WEIGHTS.items():
+        entry = timeframes_data.get(tf)
+        if entry is None:
+            details[tf] = {"state": "⚠️ Ma'lumot yo'q", "score": None}
+            continue
+        if is_stale(tf, entry.get("last_close_utc")):
+            details[tf] = {"state": "⚠️ Eskirgan", "score": None}
+            continue
+
+        score, error = calculate_timeframe_score(entry.get("data") or {})
+        if score is None:
+            details[tf] = {"state": f"⚠️ {error}", "score": None}
+            continue
+
+        details[tf] = {"state": timeframe_state(score), "score": score}
+        weighted_sum += score * weight
+        valid_weight_sum += weight
+        valid_count += 1
+
+    if valid_count < 3 or valid_weight_sum == 0:
+        return {
+            "details": details,
+            "normalized": None,
+            "consensus": "Umumiy xulosa yo'q — ma'lumot yetarli emas",
+            "quality": "past — ma'lumot yetarli emas",
+            "valid_count": valid_count,
+        }
+
+    normalized = (weighted_sum / (5 * valid_weight_sum)) * 50
+    quality = "to'liq" if valid_count == 4 else "cheklangan"
+    return {
+        "details": details,
+        "normalized": round(normalized, 2),
+        "consensus": consensus_label(normalized),
+        "quality": quality,
+        "valid_count": valid_count,
+    }
+
+
+def format_consensus_report(symbol, result, market_type="spot"):
+    lines = [f"🧭 {symbol} — timeframe'lar kelishuvi"]
+    for tf in ("15m", "1h", "4h", "1d"):
+        item = result["details"].get(tf, {})
+        score = item.get("score")
+        score_text = f" | ball: {score:+d}" if score is not None else ""
+        lines.append(f"• {tf}: {item.get('state', '—')}{score_text}")
+
+    lines.append(f"Umumiy xulosa: {result['consensus']}")
+    lines.append(f"Tahlil sifati: {result['quality']} ({result['valid_count']}/4 TF)")
+    if result.get("normalized") is not None:
+        lines.append(f"Normallashtirilgan ball: {result['normalized']:+.2f} / 50")
+    lines.extend([
+        f"Bozor turi: {market_type}",
+        "Shariatga muvofiqlik: avtomatik tasdiqlanmagan.",
+        "Yakuniy xulosa uchun mustaqil tekshiruv zarur.",
+        "Izoh: bu ko'rsatkich kelajakdagi narx yoki foyda kafolati emas.",
+    ])
+    return "\\n".join(lines)
+
+
 def analyze_timeframe(symbol, interval, label):
     rows = get_okx_klines(symbol, interval)
     closes = [float(row[4]) for row in rows]
@@ -314,7 +449,8 @@ def analyze_timeframe(symbol, interval, label):
     else: status = 'Kuzatish'
     width_ms = {'15m': 900000, '1h': 3600000, '4h': 14400000, '1d': 86400000}[interval]
     candle_start = datetime.fromtimestamp(rows[-1][0] / 1000, tz=timezone.utc).astimezone(TASHKENT)
-    candle_close = datetime.fromtimestamp((rows[-1][0] + width_ms) / 1000, tz=timezone.utc).astimezone(TASHKENT)
+    last_close_utc = datetime.fromtimestamp((rows[-1][0] + width_ms) / 1000, tz=timezone.utc)
+    candle_close = last_close_utc.astimezone(TASHKENT)
     piv_lows, piv_highs = [], []
     w = 2
     for i in range(w, len(rows) - w):
@@ -345,7 +481,15 @@ def analyze_timeframe(symbol, interval, label):
         f'• Taxminiy resistance: {resistance_text}\n'
         f'• Holat: {status}'
     )
-    return {'status': status, 'details': details}
+    return {
+        'status': status, 'details': details,
+        'interval': interval, 'label': label,
+        'last_close_utc': last_close_utc,
+        'metrics': {
+            'ema20': e20, 'ema50': e50, 'close': last,
+            'macd_hist': mh, 'rsi': r, 'volume_ratio': volume_ratio,
+        },
+    }
 OKX_BASE = "https://www.okx.com/api/v5"
 
 def okx_symbol(symbol):
@@ -444,18 +588,40 @@ def analyze(symbol):
     if age > 15 * 60: raise ValueError(f'CoinGecko joriy narx ma’lumoti eskirgan: {age // 60} daqiqa')
     updated_text = datetime.fromtimestamp(updated, tz=timezone.utc).astimezone(TASHKENT).strftime('%Y-%m-%d %H:%M:%S')
     age_text = f'{age // 60} daqiqa {age % 60} soniya'
-    timeframes = [
-        analyze_timeframe(symbol, '15m', 'Juda qisqa muddat'),
-        analyze_timeframe(symbol, '1h', 'Qisqa muddat'),
-        analyze_timeframe(symbol, '4h', 'O‘rta muddat'),
-        analyze_timeframe(symbol, '1d', 'Kunlik yo‘nalish'),
+    timeframe_specs = [
+        ('15m', 'Juda qisqa muddat'),
+        ('1h', 'Qisqa muddat'),
+        ('4h', 'O‘rta muddat'),
+        ('1d', 'Kunlik yo‘nalish'),
     ]
+    timeframes = []
+    consensus_data = {}
+    for interval, label in timeframe_specs:
+        try:
+            item = analyze_timeframe(symbol, interval, label)
+            timeframes.append(item)
+            consensus_data[interval] = {
+                'data': item['metrics'],
+                'last_close_utc': item['last_close_utc'],
+            }
+        except Exception as exc:
+            logger.warning("Timeframe analysis failed for %s %s: %s", symbol, interval, exc)
+            timeframes.append({
+                'status': "Ma'lumot yo'q",
+                'details': f"{label} ({interval}, OKX):\\n• ⚠️ Ma'lumot olinmadi: {exc}",
+                'interval': interval,
+                'label': label,
+            })
+
+    consensus_result = calculate_consensus(consensus_data)
+    consensus_text = format_consensus_report(symbol, consensus_result, market_type="spot")
     report = (
         f'📊 {symbol} — spot bozorining ta’limiy kuzatuvi\n\n'
         f'💵 CoinGecko joriy narxi: ${fmt(spot)}\n'
         f'🕒 Manba yangilangan vaqt (Toshkent): {updated_text}\n'
         f'⌛ Ma’lumot yoshi: {age_text}\n\n'
         + '\n\n'.join(item['details'] for item in timeframes) + '\n\n'
+        + consensus_text + '\n\n'
         'Ro‘yxat: foydalanuvchi kiritgan ta’limiy kuzatuv juftligi; shariatga muvofiqlik mustaqil tasdiqlanmagan.\n\n'
         'Indikatorlar va tarixiy zonalar xato bo‘lishi mumkin. Bu moliyaviy maslahat, fatvo yoki shaxsiy savdo ko‘rsatmasi emas.'
     )
