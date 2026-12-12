@@ -478,7 +478,7 @@ def analyze_timeframe(symbol, interval, label):
         f'• RSI14: {fmt(r)}\n'
         f'• MACD: {fmt(ml)} | Signal: {fmt(ms)} | Histogram: {fmt(mh)}\n'
         f'• Oxirgi 20 sham High/Low (USD): {fmt(recent_low)} – {fmt(recent_high)}\n'
-        f'• Quote hajm: oxirgi sham / 20 sham o‘rtachasi = {volume_ratio:.2f}x\n'
+        (f'• Quote hajm: oxirgi sham / 20 sham o‘rtachasi = {volume_ratio:.2f}x\n' if volume_ratio is not None else '• Quote hajm: ma’lumot yetarli emas; ballga qo‘shilmadi\n')
         f'• Taxminiy support: {support_text}\n'
         f'• Taxminiy resistance: {resistance_text}\n'
         f'• Holat: {status}'
