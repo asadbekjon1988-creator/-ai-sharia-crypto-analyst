@@ -680,14 +680,61 @@ async def monitor_market(context: ContextTypes.DEFAULT_TYPE):
                 delete_alert(alert["id"])
             except Exception:
                 logger.exception("Alert #%s delivery failed; kept in database", alert["id"])
+def build_daily_market_digest():
+    """Faktlarga asoslangan kunlik bozor xulosasi; LLM tavsiyasi yoki signal bermaydi."""
+    lines = ["☀️ KUNLIK KRIPTO BOZOR XULOSASI (ta'limiy)"]
+    try:
+        response = requests.get(
+            COINGECKO_BASE + "/simple/price",
+            params={"ids": "bitcoin,ethereum", "vs_currencies": "usd", "include_24hr_change": "true"},
+            headers=_coingecko_headers(), timeout=15,
+        )
+        response.raise_for_status()
+        prices = response.json()
+        for coin_id, label in (("bitcoin", "BTC"), ("ethereum", "ETH")):
+            item = prices.get(coin_id, {})
+            price, change = item.get("usd"), item.get("usd_24h_change")
+            if price is not None:
+                delta = f" ({change:+.2f}% 24 soat)" if change is not None else ""
+                lines.append(f"• {label}: ${price:,.2f}{delta}")
+            else:
+                lines.append(f"• {label}: ma'lumot mavjud emas")
+    except (requests.RequestException, ValueError, KeyError):
+        logger.exception("Daily digest prices unavailable")
+        lines.append("• BTC/ETH narxlari vaqtincha olinmadi.")
+
+    try:
+        response = requests.get("https://api.alternative.me/fng/", params={"limit": 2}, timeout=15)
+        response.raise_for_status()
+        rows = response.json().get("data", [])
+        if rows:
+            today = rows[0]
+            yesterday = rows[1] if len(rows) > 1 else {}
+            lines.append(
+                f"• Fear & Greed: {today.get('value', 'N/A')} ({today.get('value_classification', 'N/A')}); "
+                f"kecha: {yesterday.get('value', 'N/A')}"
+            )
+        else:
+            lines.append("• Fear & Greed: ma'lumot mavjud emas")
+    except (requests.RequestException, ValueError, KeyError):
+        logger.exception("Daily digest Fear & Greed unavailable")
+        lines.append("• Fear & Greed indeksi vaqtincha olinmadi.")
+
+    lines.append("")
+    lines.append("Bu raqamlar umumiy bozor konteksti; al/sot tavsiyasi yoki shariat tasdig'i emas.")
+    return "\n".join(lines)
+
+
 async def daily_report(context: ContextTypes.DEFAULT_TYPE):
     symbols = get_watchlist()
     if not symbols:
         return
     try:
+        digest = await asyncio.to_thread(build_daily_market_digest)
+        await context.bot.send_message(chat_id=OWNER_CHAT_ID, text=digest)
         await context.bot.send_message(
             chat_id=OWNER_CHAT_ID,
-            text="☀️ Kunlik bozor kuzatuvi. Bu hisobot savdo tavsiyasi emas.",
+            text="📊 Kuzatuv ro'yxatidagi aktivlar bo'yicha texnik xulosalar quyida. Bu hisobot savdo tavsiyasi emas.",
         )
         for symbol in symbols[:10]:
             try:
