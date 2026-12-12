@@ -681,7 +681,7 @@ async def monitor_market(context: ContextTypes.DEFAULT_TYPE):
     for symbol in load_watchlist()[:10]:
         try:
             _, data = await asyncio.to_thread(analyze, symbol)
-            state = data["short"]["status"]
+            state = data["timeframes"][2]["status"]
             old = old_states.get(symbol)
             old_states[symbol] = state
             if old is not None and old != state:
