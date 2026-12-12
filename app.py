@@ -426,7 +426,7 @@ def format_consensus_report(symbol, result, market_type="spot"):
         "Yakuniy xulosa uchun mustaqil tekshiruv zarur.",
         "Izoh: bu ko'rsatkich kelajakdagi narx yoki foyda kafolati emas.",
     ])
-    return "\\n".join(lines)
+    return "\n".join(lines)
 
 
 def analyze_timeframe(symbol, interval, label):
@@ -608,7 +608,7 @@ def analyze(symbol):
             logger.warning("Timeframe analysis failed for %s %s: %s", symbol, interval, exc)
             timeframes.append({
                 'status': "Ma'lumot yo'q",
-                'details': f"{label} ({interval}, OKX):\\n• ⚠️ Ma'lumot olinmadi: {exc}",
+                'details': f"{label} ({interval}, OKX):\n• ⚠️ Ma'lumot olinmadi: {exc}",
                 'interval': interval,
                 'label': label,
             })
