@@ -310,7 +310,7 @@ STALE_LIMITS = {
 
 def calculate_timeframe_score(tf_data):
     """Bitta timeframe uchun -5..+5 ball; yetishmagan qiymat xato qaytaradi."""
-    required = ("ema20", "ema50", "close", "macd_hist", "rsi", "volume_ratio")
+    required = ("ema20", "ema50", "close", "macd_hist", "rsi")
     for key in required:
         if tf_data.get(key) is None:
             return None, f"'{key}' yetishmaydi"
@@ -321,11 +321,13 @@ def calculate_timeframe_score(tf_data):
     score += 1 if tf_data["macd_hist"] > 0 else -1
     score += 1 if tf_data["rsi"] > 50 else -1
 
-    volume_ratio = tf_data["volume_ratio"]
-    if volume_ratio >= 1.2:
-        score += 1
-    elif volume_ratio < 0.8:
-        score -= 1
+    # Hajm nisbati bo'lmasa, uni salbiy signal deb hisoblamaymiz.
+    volume_ratio = tf_data.get("volume_ratio")
+    if volume_ratio is not None:
+        if volume_ratio >= 1.2:
+            score += 1
+        elif volume_ratio < 0.8:
+            score -= 1
 
     return score, None
 
@@ -439,7 +441,7 @@ def analyze_timeframe(symbol, interval, label):
     ml, ms, mh = macd(closes)
     recent_low, recent_high = min(lows[-20:]), max(highs[-20:])
     avg_volume = sum(volumes[-21:-1]) / 20
-    volume_ratio = volumes[-1] / avg_volume if avg_volume else 0
+    volume_ratio = volumes[-1] / avg_volume if avg_volume > 0 else None
     if e20 is not None and e50 is not None and last > e20 > e50: trend = 'Ko‘tarilish yo‘nalishi'
     elif e20 is not None and e50 is not None and last < e20 < e50: trend = 'Pasayish yo‘nalishi'
     else: trend = 'Aralash / yonlama'
