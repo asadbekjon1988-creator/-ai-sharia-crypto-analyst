@@ -981,6 +981,42 @@ class HealthHandler(BaseHTTPRequestHandler):
 
     def log_message(self, format, *args): return
 
+@owner_only
+async def backtest_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    import backtest
+    args = context.args or []
+    symbol = (args[0] if len(args) > 0 else "BTCUSDT").upper()
+    bar = args[1] if len(args) > 1 else "4H"
+    try:
+        days = int(args[2]) if len(args) > 2 else 30
+    except ValueError:
+        await update.message.reply_text("Format: /backtest BTCUSDT 4H 30")
+        return
+    if not SYMBOL_RE.match(symbol) or bar not in backtest.BAR_MS or not 1 <= days <= 365:
+        await update.message.reply_text(
+            "Format: /backtest SYMBOL BAR DAYS\nBAR: 15m, 1H, 4H, 1D | DAYS: 1–365\nMasalan: /backtest BTCUSDT 4H 30"
+        )
+        return
+    await update.message.reply_text("⏳ Tarixiy backtest hisoblanmoqda...")
+    try:
+        rows = await asyncio.to_thread(backtest.get_candles, symbol, bar, days)
+        result = await asyncio.to_thread(backtest.run_backtest, rows)
+    except Exception as exc:
+        logger.exception("Backtest failed")
+        await update.message.reply_text(f"❌ Backtest bajarilmadi: {exc}")
+        return
+    acc = result["directional_accuracy_pct"]
+    acc_text = "mavjud emas (signal yo'q)" if acc is None else f"{acc:.2f}% ({result['correct']}/{result['evaluated']})"
+    await update.message.reply_text(
+        f"📊 Ta'limiy backtest: {symbol} | {bar} | oxirgi {days} kun\n"
+        f"• Yopilgan shamlar: {result['candles']}\n"
+        f"• Baholangan signallar: {result['evaluated']}\n"
+        f"• Bullish: {result['bullish']} | Bearish: {result['bearish']} | Neytral (o'tkazib yuborilgan): {result['neutral']}\n"
+        f"• Yo'nalish aniqligi: {acc_text}\n\n"
+        "Eslatma: bu faqat o'tmish ma'lumoti, kelajakni bashorat qilmaydi. Komissiya, slippage va risk hisobga olinmagan. Moliyaviy maslahat emas."
+    )
+
+
 def main():
     init_db()
     token = os.getenv("BOT_TOKEN")
@@ -991,7 +1027,7 @@ def main():
         ("scan", scan_command), ("learn", learn_command),
         ("add", add_command), ("remove", remove_command), ("alert", alert_command),
         ("alerts", alerts_command), ("cancel", cancel_command), ("time", time_command),
-        ("data", data_command), ("journal", journal_command),
+        ("data", data_command), ("journal", journal_command), ("backtest", backtest_command),
     ]: app.add_handler(CommandHandler(command, handler))
     if app.job_queue:
         app.job_queue.run_repeating(monitor_market, interval=600, first=60, name="market-monitor")
