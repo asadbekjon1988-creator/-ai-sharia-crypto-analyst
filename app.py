@@ -602,7 +602,7 @@ def build_extra_context(symbol, last_price):
             out.append("Qo'shimcha ma'lumotning bir qismi vaqtincha olinmadi.")
     return "\n".join(out)
 
-def analyze(symbol):
+def analyze(symbol, include_extra=True):
     symbol = symbol.upper()
     allowed = get_watchlist()
     if symbol not in allowed:
@@ -648,9 +648,10 @@ def analyze(symbol):
         'Ro‘yxat: foydalanuvchi kiritgan ta’limiy kuzatuv juftligi; shariatga muvofiqlik mustaqil tasdiqlanmagan.\n\n'
         'Indikatorlar va tarixiy zonalar xato bo‘lishi mumkin. Bu moliyaviy maslahat, fatvo yoki shaxsiy savdo ko‘rsatmasi emas.'
     )
-    extra = build_extra_context(symbol, spot)
-    marker = 'Ro\u2018yxat:'
-    report = report.replace(marker, '📎 Qo\'shimcha ma\'lumot (OKX, taxminiy):\n' + extra + '\n\n' + marker, 1)
+    if include_extra:
+        extra = build_extra_context(symbol, spot)
+        marker = 'Ro\u2018yxat:'
+        report = report.replace(marker, '📎 Qo\'shimcha ma\'lumot (OKX, taxminiy):\n' + extra + '\n\n' + marker, 1)
     return report, {'timeframes': timeframes, 'consensus': consensus_result['consensus'], 'price': spot, 'normalized': consensus_result.get('normalized'), 'valid_count': consensus_result.get('valid_count'), 'updated': updated, 'age': age}
 @owner_only
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -742,23 +743,44 @@ async def tavsiya_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not symbols:
         await update.message.reply_text("Kuzatuv ro‘yxati bo‘sh. Avval /add BTCUSDT kabi juftlik qo‘shing.")
         return
-    await update.message.reply_text("⏳ Ta’limiy senariylar hisoblanmoqda...")
-    for symbol in symbols[:8]:
+    selected = symbols[:8]
+    await update.message.reply_text(
+        "⏳ Ta’limiy senariylar hisoblanmoqda: " + ", ".join(selected) +
+        "\nQo‘shimcha orderbook/derivativ so‘rovlari o‘tkazib yuboriladi — natija tezroq kelishi uchun."
+    )
+    completed = 0
+    for symbol in selected:
         try:
-            _, data = await asyncio.to_thread(analyze, symbol)
+            _, data = await asyncio.to_thread(analyze, symbol, False)
             if data:
                 report = await asyncio.to_thread(format_tavsiya_scenario, symbol, data)
                 await update.message.reply_text(report)
+                completed += 1
             else:
                 await update.message.reply_text(f"{symbol}: KUTISH — kuzatuv ro‘yxatida yo‘q.")
-        except (requests.RequestException, ValueError, KeyError, IndexError, RuntimeError, TypeError):
+        except Exception:
             logger.exception("Tavsiya button analysis failed for %s", symbol)
-            await update.message.reply_text(f"{symbol}: KUTISH — ma’lumot olinmadi.")
+            await update.message.reply_text(f"{symbol}: KUTISH — ma’lumot olinmadi. Keyingi juftlik tekshiriladi.")
+    await update.message.reply_text(f"✅ Tavsiya hisoboti yakunlandi: {completed}/{len(selected)} ta juftlik.")
 
 
 @owner_only
 async def tahlil_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Batafsil tahlil uchun juftlik yuboring: /check BTCUSDT")
+    symbols = await asyncio.to_thread(get_watchlist)
+    if not symbols:
+        await update.message.reply_text("Kuzatuv ro‘yxati bo‘sh. Avval /add BTCUSDT kabi juftlik qo‘shing.")
+        return
+    symbol = "BTCUSDT" if "BTCUSDT" in symbols else symbols[0]
+    await update.message.reply_text(f"⏳ {symbol} bo‘yicha batafsil spot tahlil olinmoqda...")
+    try:
+        report, _ = await asyncio.to_thread(analyze, symbol)
+        await update.message.reply_text(report)
+    except requests.RequestException:
+        logger.exception("Tahlil button market API request failed for %s", symbol)
+        await update.message.reply_text("Bozor ma’lumotlari vaqtincha olinmadi. Texnik sabab logga yozildi.")
+    except Exception:
+        logger.exception("Tahlil button analysis failed for %s", symbol)
+        await update.message.reply_text("Tahlilni hisoblashda xatolik yuz berdi. Keyingi urinishda qayta tekshiring.")
 
 @owner_only
 async def ro_yxat_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
