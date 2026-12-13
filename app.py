@@ -687,9 +687,9 @@ def analyze(symbol, include_extra=True):
     validation = validate_market_inputs(symbol, spot, age, consensus_result)
     consensus_text = format_consensus_report(symbol, consensus_result, market_type="spot")
     validation_text = (
-        "\\n🛡 Ma'lumot tekshiruvi: " + ("O'TDI" if validation["valid"] else "O'TMADI — ssenariy bekor qilinadi")
-        + "\\n• Timeframe mosligi: " + validation["alignment"]
-        + ("\\n• Tekshiruv izohi: " + "; ".join(validation["issues"]) if validation["issues"] else "")
+        "\n🛡 Ma'lumot tekshiruvi: " + ("O'TDI" if validation["valid"] else "O'TMADI — ssenariy bekor qilinadi")
+        + "\n• Timeframe mosligi: " + validation["alignment"]
+        + ("\n• Tekshiruv izohi: " + "; ".join(validation["issues"]) if validation["issues"] else "")
     )
     report = (
         f'📊 {symbol} — spot bozorining ta’limiy kuzatuvi\n\n'
@@ -697,7 +697,7 @@ def analyze(symbol, include_extra=True):
         f'🕒 Manba yangilangan vaqt (Toshkent): {updated_text}\n'
         f'⌛ Ma’lumot yoshi: {age_text}\n\n'
         + '\n\n'.join(item['details'] for item in timeframes) + '\n\n'
-        + consensus_text + validation_text + '\\n\\n'
+        + consensus_text + validation_text + '\n\n'
         'Ro‘yxat: foydalanuvchi kiritgan ta’limiy kuzatuv juftligi; shariatga muvofiqlik mustaqil tasdiqlanmagan.\n\n'
         'Indikatorlar va tarixiy zonalar xato bo‘lishi mumkin. Bu moliyaviy maslahat, fatvo yoki shaxsiy savdo ko‘rsatmasi emas.'
     )
@@ -749,7 +749,7 @@ def format_tavsiya_scenario(symbol, data):
                 "Risk/Foyda: —\nHolat: KUTISH\nSupport: —\nResistance: —\n"
                 "Sabab: majburiy tekshiruvdan o'tmadi yoki 4 timeframe yetarli mos emas.\n"
                 f"Tekshiruv: {validation.get('alignment', 'Aniqlanmadi')}\n"
-                + ("Tekshiruv xatolari: " + "; ".join(validation.get("issues", [])) + "\\n" if validation.get("issues") else "")
+                + ("Tekshiruv xatolari: " + "; ".join(validation.get("issues", [])) + "\n" if validation.get("issues") else "")
                 + f"Ma’lumot yangiligi: {age // 60 if age is not None else '?'} daqiqa\n"
                 "⚠️ Ta’limiy ssenariy bekor qilindi; narx darajalari chiqarilmadi.")
     rows = get_klines(symbol, "4h")
