@@ -754,6 +754,11 @@ async def tavsiya_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             _, data = await asyncio.to_thread(analyze, symbol, False)
             if data:
                 report = await asyncio.to_thread(format_tavsiya_scenario, symbol, data)
+                # Himoya: formatter kelajakda async bo‘lib qolsa ham Telegram'ga coroutine yuborilmasin.
+                if asyncio.iscoroutine(report):
+                    report = await report
+                if not isinstance(report, str):
+                    report = str(report)
                 await update.message.reply_text(report)
                 completed += 1
             else:
