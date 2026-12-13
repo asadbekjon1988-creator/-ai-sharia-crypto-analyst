@@ -674,6 +674,9 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/data BTCUSDT — narx va manba ma'lumoti\n"
         "/journal [SYMBOL] izoh — qaror jurnali (oxirgi 10 ta: /journal)\n"
         "/learn — indikatorlar haqida qisqa qo'llanma\n"
+        "📌 Tavsiya — tugma: kuzatuv ro'yxati uchun ta'limiy virtual ssenariy (trend, support/resistance; real savdo tavsiyasi emas)\n"
+        "📊 Tahlil — tugma: batafsil tahlilni boshlash\n"
+        "📋 Ro'yxat — tugma: kuzatuv ro'yxatini ko'rsatish\n"
         "/help — yordam"
     )
 
