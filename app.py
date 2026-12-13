@@ -602,6 +602,53 @@ def build_extra_context(symbol, last_price):
             out.append("Qo'shimcha ma'lumotning bir qismi vaqtincha olinmadi.")
     return "\n".join(out)
 
+def validate_market_inputs(symbol, spot, spot_age, consensus_result):
+    """Joriy narx manbalari va to'rt timeframe sifati bo'yicha qat'iy nazorat."""
+    issues = []
+    if spot_age is None or spot_age > 15 * 60:
+        issues.append("CoinGecko joriy narxi eskirgan")
+
+    # CoinGecko va OKX spot ticker narxlarini solishtirish.
+    try:
+        ticker = _okx_get("/market/ticker", {"instId": okx_symbol(symbol)})
+        if not ticker or not isinstance(ticker[0], dict):
+            raise ValueError("OKX ticker javobi bo'sh")
+        okx_price = float(ticker[0].get("last") or 0)
+        okx_ts = int(ticker[0].get("ts") or 0)
+        ticker_age = max(0, int(datetime.now(timezone.utc).timestamp() * 1000) - okx_ts)
+        if okx_price <= 0 or okx_ts <= 0:
+            raise ValueError("OKX ticker narxi yoki vaqti noto'g'ri")
+        if ticker_age > 120_000:
+            issues.append(f"OKX ticker eskirgan ({ticker_age // 1000} soniya)")
+        discrepancy = abs(spot - okx_price) / ((spot + okx_price) / 2) * 100
+        if discrepancy > 1.0:
+            issues.append(f"CoinGecko/OKX narx farqi {discrepancy:.2f}% (chegara 1.00%)")
+    except Exception as exc:
+        issues.append(f"OKX joriy narxini tasdiqlab bo'lmadi: {exc}")
+
+    details = consensus_result.get("details", {})
+    valid = [details.get(tf, {}).get("score") for tf in ("15m", "1h", "4h", "1d")]
+    if consensus_result.get("valid_count") != 4 or any(v is None for v in valid):
+        issues.append("4 timeframe to'liq va yangi emas")
+    else:
+        bullish = sum(v >= 3 for v in valid)
+        bearish = sum(v <= -3 for v in valid)
+        if bullish >= 3 and bearish == 0:
+            alignment = "Ko'tarilish tomonga mos (kamida 3/4)"
+        elif bearish >= 3 and bullish == 0:
+            alignment = "Pasayish tomonga mos (kamida 3/4)"
+        else:
+            alignment = "Timeframe'lar o'zaro qarama-qarshi yoki yetarlicha mos emas"
+            issues.append(alignment)
+
+    return {
+        "valid": not issues,
+        "issues": issues,
+        "alignment": alignment if consensus_result.get("valid_count") == 4 and all(v is not None for v in valid) else "Aniqlanmadi",
+        "okx_price": okx_price if "okx_price" in locals() else None,
+    }
+
+
 def analyze(symbol, include_extra=True):
     symbol = symbol.upper()
     allowed = get_watchlist()
@@ -637,14 +684,20 @@ def analyze(symbol, include_extra=True):
             })
 
     consensus_result = calculate_consensus(consensus_data)
+    validation = validate_market_inputs(symbol, spot, age, consensus_result)
     consensus_text = format_consensus_report(symbol, consensus_result, market_type="spot")
+    validation_text = (
+        "\\n🛡 Ma'lumot tekshiruvi: " + ("O'TDI" if validation["valid"] else "O'TMADI — ssenariy bekor qilinadi")
+        + "\\n• Timeframe mosligi: " + validation["alignment"]
+        + ("\\n• Tekshiruv izohi: " + "; ".join(validation["issues"]) if validation["issues"] else "")
+    )
     report = (
         f'📊 {symbol} — spot bozorining ta’limiy kuzatuvi\n\n'
         f'💵 CoinGecko joriy narxi: ${fmt(spot)}\n'
         f'🕒 Manba yangilangan vaqt (Toshkent): {updated_text}\n'
         f'⌛ Ma’lumot yoshi: {age_text}\n\n'
         + '\n\n'.join(item['details'] for item in timeframes) + '\n\n'
-        + consensus_text + '\n\n'
+        + consensus_text + validation_text + '\\n\\n'
         'Ro‘yxat: foydalanuvchi kiritgan ta’limiy kuzatuv juftligi; shariatga muvofiqlik mustaqil tasdiqlanmagan.\n\n'
         'Indikatorlar va tarixiy zonalar xato bo‘lishi mumkin. Bu moliyaviy maslahat, fatvo yoki shaxsiy savdo ko‘rsatmasi emas.'
     )
@@ -652,7 +705,7 @@ def analyze(symbol, include_extra=True):
         extra = build_extra_context(symbol, spot)
         marker = 'Ro\u2018yxat:'
         report = report.replace(marker, '📎 Qo\'shimcha ma\'lumot (OKX, taxminiy):\n' + extra + '\n\n' + marker, 1)
-    return report, {'timeframes': timeframes, 'consensus': consensus_result['consensus'], 'price': spot, 'normalized': consensus_result.get('normalized'), 'valid_count': consensus_result.get('valid_count'), 'updated': updated, 'age': age}
+    return report, {'timeframes': timeframes, 'consensus': consensus_result['consensus'], 'price': spot, 'normalized': consensus_result.get('normalized'), 'valid_count': consensus_result.get('valid_count'), 'updated': updated, 'age': age, 'validation': validation}
 @owner_only
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     keyboard = ReplyKeyboardMarkup([["📌 Tavsiya"], ["📊 Tahlil", "📋 Ro‘yxat"]], resize_keyboard=True)
@@ -686,15 +739,19 @@ def format_tavsiya_scenario(symbol, data):
     score = data.get("normalized")
     age = data.get("age")
     consensus = data.get("consensus") or "Aniqlanmadi"
-    if price is None or score is None or data.get("valid_count", 0) < 3 or age is None or age > 900:
+    validation = data.get("validation") or {"valid": False, "issues": ["Majburiy ma'lumot tekshiruvi mavjud emas"], "alignment": "Aniqlanmadi"}
+    if (not validation.get("valid") or price is None or score is None
+            or data.get("valid_count", 0) != 4 or age is None or age > 900):
         return (f"📌 {symbol} — TAVSIYA (ta’limiy)\nJoriy narx: " +
                 (f"$ {fmt(price)}" if price is not None else "aniqlanmadi") +
                 "\nTrend: Aniqlanmadi\nTrend kuchi: Zaif/ma’lumot yetarli emas\n"
                 "Virtual kirish: —\nStop-Loss: —\nTake-Profit 1: —\nTake-Profit 2: —\n"
                 "Risk/Foyda: —\nHolat: KUTISH\nSupport: —\nResistance: —\n"
-                "Sabab: 4 timeframe bo‘yicha yetarli moslik aniqlanmadi.\n"
-                f"Ma’lumot yangiligi: {age // 60 if age is not None else '?'} daqiqa\n"
-                "⚠️ Bu ta’limiy kuzatuv ssenariysi.")
+                "Sabab: majburiy tekshiruvdan o'tmadi yoki 4 timeframe yetarli mos emas.\n"
+                f"Tekshiruv: {validation.get('alignment', 'Aniqlanmadi')}\n"
+                + ("Tekshiruv xatolari: " + "; ".join(validation.get("issues", [])) + "\\n" if validation.get("issues") else "")
+                + f"Ma’lumot yangiligi: {age // 60 if age is not None else '?'} daqiqa\n"
+                "⚠️ Ta’limiy ssenariy bekor qilindi; narx darajalari chiqarilmadi.")
     rows = get_klines(symbol, "4h")
     highs = [float(row[2]) for row in rows]
     lows = [float(row[3]) for row in rows]
