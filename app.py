@@ -630,7 +630,7 @@ def analyze(symbol):
     extra = build_extra_context(symbol, spot)
     marker = 'Ro\u2018yxat:'
     report = report.replace(marker, '📎 Qo\'shimcha ma\'lumot (OKX, taxminiy):\n' + extra + '\n\n' + marker, 1)
-    return report, {'timeframes': timeframes}
+    return report, {'timeframes': timeframes, 'consensus': consensus_result['consensus']}
 @owner_only
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("Assalomu alaykum! AI Sharia Crypto Analyst. Bot spot bozorini ta'limiy tahlil qiladi, savdo bajarmaydi. /help")
@@ -770,15 +770,23 @@ async def check_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     symbols = get_watchlist()
     if not symbols:
-        await update.message.reply_text("Allowlist bo'sh. Tekshirilgan aktiv yo'q."); return
-    await update.message.reply_text(f"{len(symbols)} ta juftlik tekshirilmoqda...")
-    for symbol in symbols[:10]:
+        await update.message.reply_text("Kuzatuv ro'yxati bo'sh. Tekshirilgan aktiv yo'q."); return
+    selected = symbols[:10]
+    await update.message.reply_text(f"{len(selected)} ta juftlik tekshirilmoqda...")
+    lines = ["📋 Kuzatuv ro'yxati xulosasi (ta'limiy, savdo signali emas)"]
+    for symbol in selected:
         try:
-            report, _ = await asyncio.to_thread(analyze, symbol)
-            await update.message.reply_text(report)
-        except (requests.RequestException, ValueError, KeyError, IndexError, RuntimeError):
+            _, data = await asyncio.to_thread(analyze, symbol)
+            if data is None:
+                lines.append(f"• {symbol}: ro'yxatda yo'q")
+                continue
+            four_h = data["timeframes"][2]["status"]
+            lines.append(f"• {symbol}: {data['consensus']} | 4h: {four_h}")
+        except (requests.RequestException, ValueError, KeyError, IndexError, RuntimeError, TypeError):
             logger.exception("Scan analysis failed for %s", symbol)
-            await update.message.reply_text(f"{symbol}: ma'lumot olinmadi yoki tahlil xatosi.")
+            lines.append(f"• {symbol}: ma'lumot olinmadi")
+    lines.append("Batafsil: /check SYMBOL")
+    await update.message.reply_text("\n".join(lines))
 
 @owner_only
 async def learn_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1010,12 +1018,17 @@ async def backtest_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     acc = result["directional_accuracy_pct"]
     acc_text = "mavjud emas (signal yo'q)" if acc is None else f"{acc:.2f}% ({result['correct']}/{result['evaluated']})"
+    def pct(v, fmt="+.3f"):
+        return "yo'q" if v is None else f"{v:{fmt}}%"
     await update.message.reply_text(
         f"📊 Ta'limiy backtest: {symbol} | {bar} | oxirgi {days} kun\n"
         f"• Yopilgan shamlar: {result['candles']}\n"
         f"• Baholangan signallar: {result['evaluated']}\n"
         f"• Bullish: {result['bullish']} | Bearish: {result['bearish']} | Neytral (o'tkazib yuborilgan): {result['neutral']}\n"
-        f"• Yo'nalish aniqligi: {acc_text}\n\n"
+        f"• Yo'nalish aniqligi: {acc_text}\n"
+        f"• Bullish signal, keyingi sham o'rtacha o'zgarishi: {pct(result['bull_avg_gross_pct'])} (komissiyasiz), "
+        f"{pct(result['bull_avg_net_pct'])} (0.2% komissiyadan keyin)\n"
+        f"• Barcha shamlar o'rtacha o'zgarishi (taqqoslash uchun): {pct(result['all_avg_pct'])}\n\n"
         "Eslatma: bu faqat o'tmish ma'lumoti, kelajakni bashorat qilmaydi. Komissiya, slippage va risk hisobga olinmagan. Moliyaviy maslahat emas."
     )
 
