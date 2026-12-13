@@ -651,7 +651,7 @@ def analyze(symbol):
     extra = build_extra_context(symbol, spot)
     marker = 'Ro\u2018yxat:'
     report = report.replace(marker, '📎 Qo\'shimcha ma\'lumot (OKX, taxminiy):\n' + extra + '\n\n' + marker, 1)
-    return report, {'timeframes': timeframes, 'consensus': consensus_result['consensus'], 'price': spot}
+    return report, {'timeframes': timeframes, 'consensus': consensus_result['consensus'], 'price': spot, 'normalized': consensus_result.get('normalized'), 'valid_count': consensus_result.get('valid_count'), 'updated': updated, 'age': age}
 @owner_only
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     keyboard = ReplyKeyboardMarkup([["📌 Tavsiya"], ["📊 Tahlil", "📋 Ro‘yxat"]], resize_keyboard=True)
@@ -678,32 +678,80 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 @owner_only
+def format_tavsiya_scenario(symbol, data):
+    price = data.get("price")
+    score = data.get("normalized")
+    age = data.get("age")
+    consensus = data.get("consensus") or "Aniqlanmadi"
+    if price is None or score is None or data.get("valid_count", 0) < 3 or age is None or age > 900:
+        return (f"📌 {symbol} — TAVSIYA (ta’limiy)\nJoriy narx: " +
+                (f"$ {fmt(price)}" if price is not None else "aniqlanmadi") +
+                "\nTrend: Aniqlanmadi\nTrend kuchi: Zaif/ma’lumot yetarli emas\n"
+                "Virtual kirish: —\nStop-Loss: —\nTake-Profit 1: —\nTake-Profit 2: —\n"
+                "Risk/Foyda: —\nHolat: KUTISH\nSupport: —\nResistance: —\n"
+                "Sabab: 4 timeframe bo‘yicha yetarli moslik aniqlanmadi.\n"
+                f"Ma’lumot yangiligi: {age // 60 if age is not None else '?'} daqiqa\n"
+                "⚠️ Bu ta’limiy kuzatuv ssenariysi.")
+    rows = get_klines(symbol, "4h")
+    highs = [float(row[2]) for row in rows]
+    lows = [float(row[3]) for row in rows]
+    w = 3
+    pivot_lows, pivot_highs = [], []
+    for i in range(w, len(rows) - w):
+        if lows[i] == min(lows[i-w:i+w+1]): pivot_lows.append(lows[i])
+        if highs[i] == max(highs[i-w:i+w+1]): pivot_highs.append(highs[i])
+    supports = [v for v in pivot_lows if v < price]
+    resistances = [v for v in pivot_highs if v > price]
+    support = max(supports) if supports else None
+    resistance = min(resistances) if resistances else None
+    trend = "O‘sish" if score >= 10 else ("Pasayish" if score <= -10 else "Aralash")
+    strength = "Kuchli" if abs(score) >= 25 else ("O‘rtacha" if abs(score) >= 10 else "Zaif")
+    virtual_entry = price
+    if trend == "O‘sish" and support is not None and price > support:
+        risk = price - support
+        stop = support
+        tp1, tp2 = price + risk, price + 2*risk
+        status = "KUTISH — ijobiy ta’limiy senariy"
+    elif trend == "Pasayish" and resistance is not None and resistance > price:
+        risk = resistance - price
+        stop = resistance
+        tp1, tp2 = price - risk, price - 2*risk
+        status = "KUTISH — salbiy ta’limiy senariy"
+    else:
+        risk = None
+        stop = tp1 = tp2 = None
+        status = "KUTISH — zonalar/signal mos emas"
+    def money(v):
+        return "$" + fmt(v) if v is not None else "—"
+    reason = "4 timeframe tahlili mos kelmoqda." if data.get("valid_count") == 4 and abs(score) >= 10 else "4 timeframe tahlili to‘liq mos emas; ehtiyotkor kuzatuv."
+    return (f"📌 {symbol} — TAVSIYA (ta’limiy)\n"
+            f"Joriy narx: {money(price)}\nTrend: {trend}\nTrend kuchi: {strength}\n\n"
+            f"Virtual kirish: {money(virtual_entry) if stop is not None else '—'}\n"
+            f"Stop-Loss: {money(stop)}\nTake-Profit 1: {money(tp1)}\nTake-Profit 2: {money(tp2)}\n"
+            f"Risk/Foyda: {'1:2 (TP2)' if risk is not None else '—'}\nHolat: {status}\n\n"
+            f"Support: {money(support)}\nResistance: {money(resistance)}\n\n"
+            f"Sabab: {reason}\nMa’lumot yangiligi: {age // 60} daqiqa\n"
+            "⚠️ Bu ta’limiy kuzatuv ssenariysi. Real savdo tavsiyasi emas; shariat mosligi mustaqil tekshiriladi.")
+
+@owner_only
 async def tavsiya_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     symbols = await asyncio.to_thread(get_watchlist)
     if not symbols:
         await update.message.reply_text("Kuzatuv ro‘yxati bo‘sh. Avval /add BTCUSDT kabi juftlik qo‘shing.")
         return
-    await update.message.reply_text("⏳ Kuzatuvdagi aktivlarning ta’limiy holati tekshirilmoqda...")
-    lines = ["📌 TAVSIYA — TA’LIMIY KUZATUV XULOSASI", ""]
+    await update.message.reply_text("⏳ Ta’limiy senariylar hisoblanmoqda...")
     for symbol in symbols[:8]:
         try:
             _, data = await asyncio.to_thread(analyze, symbol)
-            consensus = data.get("consensus") if data else None
-            label = (consensus or "").lower()
-            if not data or "ma’lumot yetarli emas" in label or "xulosa yo‘q" in label:
-                state = "KUTISH — ma’lumot yetarli emas"
-            elif "ko‘tarilish" in label or "ko'tarilish" in label:
-                state = "TA’LIMIY IJOBIY SENARIY (tasdiqlanmagan)"
-            elif "pasayish" in label:
-                state = "TA’LIMIY SALBIY SENARIY (tasdiqlanmagan)"
+            if data:
+                report = await asyncio.to_thread(format_tavsiya_scenario, symbol, data)
+                await update.message.reply_text(report)
             else:
-                state = "KUTISH — yo‘nalish aralash"
-            lines.append(f"• {symbol}: {state}\n  Kelishuv: {consensus or 'aniqlanmadi'}")
+                await update.message.reply_text(f"{symbol}: KUTISH — kuzatuv ro‘yxatida yo‘q.")
         except (requests.RequestException, ValueError, KeyError, IndexError, RuntimeError, TypeError):
             logger.exception("Tavsiya button analysis failed for %s", symbol)
-            lines.append(f"• {symbol}: KUTISH — ma’lumot olinmadi")
-    lines.extend(["", "Bu shaxsiy savdo tavsiyasi emas; virtual/ta’limiy xulosa. Shariat muvofiqligi avtomatik tasdiqlanmagan.", "Bitta aktiv bo‘yicha batafsil: /check BTCUSDT"])
-    await update.message.reply_text("\n".join(lines))
+            await update.message.reply_text(f"{symbol}: KUTISH — ma’lumot olinmadi.")
+
 
 @owner_only
 async def tahlil_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
