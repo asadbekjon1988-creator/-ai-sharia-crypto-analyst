@@ -925,6 +925,82 @@ async def journal_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"Saqlandi (#{entry_id}). Jurnalni ko'rish: /journal")
 
 
+MARKET_TOP_N = 50
+MARKET_EXCLUDE_BASES = {"USDC", "FDUSD", "TUSD", "DAI", "USDE", "PYUSD", "USD1", "EUR", "EURT"}
+MARKET_LIMITS_PCT = {"15m": -3.0, "1H": -5.0, "4H": -8.0, "1D": -10.0}
+MARKET_TF_LABEL = {"15m": "15 daqiqalik", "1H": "1 soatlik", "4H": "4 soatlik", "1D": "kunlik"}
+
+def okx_top_usdt_spot(n=MARKET_TOP_N):
+    """24 soatlik USDT hajmi bo'yicha eng yirik spot juftliklar (stablecoinlarsiz)."""
+    def fetch():
+        tickers = _okx_get("/market/tickers", {"instType": "SPOT"})
+        usdt = [t for t in tickers if isinstance(t, dict) and str(t.get("instId", "")).endswith("-USDT")]
+        usdt = [t for t in usdt if t["instId"].split("-")[0] not in MARKET_EXCLUDE_BASES]
+        usdt.sort(key=lambda t: float(t.get("volCcy24h") or 0), reverse=True)
+        return [t["instId"] for t in usdt[:n]]
+    return cached_get(("okx_top_usdt", n), 3600, fetch)
+
+def okx_last_closed_change(inst, bar):
+    """Oxirgi yopilgan sham: (sham ochilish vaqti, ochilishdan yopilishgacha % o'zgarish)."""
+    rows = _okx_get("/market/candles", {"instId": inst, "bar": bar, "limit": "3"})
+    confirmed = [r for r in rows if isinstance(r, list) and len(r) > 8 and r[8] == "1"]
+    if not confirmed:
+        return None
+    row = max(confirmed, key=lambda r: int(r[0]))
+    o, c = float(row[1]), float(row[4])
+    if o <= 0:
+        return None
+    return int(row[0]), (c / o - 1) * 100
+
+def market_scan_sync(due_tfs):
+    results = {tf: [] for tf in due_tfs}
+    for inst in okx_top_usdt_spot():
+        for tf in due_tfs:
+            try:
+                out = okx_last_closed_change(inst, tf)
+            except (requests.RequestException, ValueError, KeyError, IndexError, TypeError):
+                continue
+            if out:
+                results[tf].append((inst, out[0], out[1]))
+    return results
+
+async def market_scan(context: ContextTypes.DEFAULT_TYPE):
+    now = datetime.now(timezone.utc)
+    due = ["15m"]
+    if now.minute < 15:
+        due.append("1H")
+        if now.hour % 4 == 0:
+            due.append("4H")
+        if now.hour == 0:
+            due.append("1D")
+    try:
+        results = await asyncio.to_thread(market_scan_sync, due)
+    except (requests.RequestException, ValueError, KeyError, IndexError, TypeError):
+        logger.exception("Market scan failed")
+        return
+    alerted = context.application.bot_data.setdefault("market_alerted", {})
+    sections = []
+    for tf in due:
+        candles = results.get(tf, [])
+        if not candles:
+            continue
+        newest = max(r[1] for r in candles)
+        if alerted.get(tf) == newest:
+            continue
+        alerted[tf] = newest
+        losers = sorted([r for r in candles if r[2] <= MARKET_LIMITS_PCT[tf]], key=lambda r: r[2])[:3]
+        if losers:
+            sections.append(
+                f"🔻 {MARKET_TF_LABEL[tf]} eng katta pasayish (OKX, hajm bo'yicha top {MARKET_TOP_N}):\n"
+                + "\n".join(f"• {inst}: {ch:+.2f}%" for inst, _, ch in losers)
+            )
+    if sections:
+        text = "\n\n".join(sections) + "\n\nBu savdo signali emas va shariat tekshiruvi emas. Batafsil: /check SYMBOL"
+        try:
+            await context.bot.send_message(chat_id=OWNER_CHAT_ID, text=text)
+        except Exception:
+            logger.exception("Market scan message delivery failed")
+
 async def monitor_market(context: ContextTypes.DEFAULT_TYPE):
     old_states = context.application.bot_data.setdefault("last_status", {})
     old_metrics = context.application.bot_data.setdefault("last_metrics", {})
@@ -1171,6 +1247,11 @@ def main():
     ]: app.add_handler(CommandHandler(command, handler))
     if app.job_queue:
         app.job_queue.run_repeating(monitor_market, interval=600, first=60, name="market-monitor")
+        _now = datetime.now(timezone.utc)
+        _next = _now.replace(second=0, microsecond=0, minute=(_now.minute // 15) * 15) + timedelta(minutes=1)
+        if _next <= _now:
+            _next += timedelta(minutes=15)
+        app.job_queue.run_repeating(market_scan, interval=900, first=max(5, (_next - _now).total_seconds()), name="market-scan")
         schedule_daily_report(app.job_queue, get_setting("daily_report_time", "08:00"))
     else: logger.error("JobQueue unavailable; scheduled reports disabled")
     port = int(os.getenv("PORT", "10000"))
