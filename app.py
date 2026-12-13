@@ -47,6 +47,27 @@ def cached_get(key, ttl, fetch):
         _cache[key] = (monotonic(), value)
     return value
 
+def _flipped(old_a, old_b, new_a, new_b):
+    if None in (old_a, old_b, new_a, new_b):
+        return None
+    return (old_a > old_b) != (new_a > new_b)
+
+def explain_change(old, new):
+    """4 soatlik ko'rsatkichlardagi o'zgarishdan sababni qisqa matnda qaytaradi."""
+    if not old or not new:
+        return ["sabab aniqlanmadi (oldingi ko'rsatkich yo'q)"]
+    reasons = []
+    if _flipped(old["close"], old["ema20"], new["close"], new["ema20"]):
+        reasons.append("narx EMA20 ni kesib o'tdi")
+    if _flipped(old["ema20"], old["ema50"], new["ema20"], new["ema50"]):
+        reasons.append("EMA20 EMA50 ni kesib o'tdi")
+    if _flipped(old["macd_hist"], 0, new["macd_hist"], 0):
+        reasons.append("MACD gistogrammasi ishorasini o'zgartirdi")
+    for level in (30, 50, 70):
+        if _flipped(old["rsi"], level, new["rsi"], level):
+            reasons.append(f"RSI {level} ni kesib o'tdi")
+    return reasons or ["aniq omil yo'q (ko'rsatkichlar kichik o'zgardi)"]
+
 def owner_only(handler):
     async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
         chat = update.effective_chat
@@ -630,7 +651,7 @@ def analyze(symbol):
     extra = build_extra_context(symbol, spot)
     marker = 'Ro\u2018yxat:'
     report = report.replace(marker, '📎 Qo\'shimcha ma\'lumot (OKX, taxminiy):\n' + extra + '\n\n' + marker, 1)
-    return report, {'timeframes': timeframes, 'consensus': consensus_result['consensus']}
+    return report, {'timeframes': timeframes, 'consensus': consensus_result['consensus'], 'price': spot}
 @owner_only
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("Assalomu alaykum! AI Sharia Crypto Analyst. Bot spot bozorini ta'limiy tahlil qiladi, savdo bajarmaydi. /help")
@@ -642,6 +663,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/add ETHUSDT — ro'yxatga qo'shish\n"
         "/remove DOGEUSDT — ro'yxatdan olib tashlash\n"
         "/check BTCUSDT — bitta juftlik hisoboti\n"
+        "/compare BTCUSDT ETHUSDT — ikki juftlikni solishtirish\n"
         "/scan — ro'yxatdagi barcha juftliklar\n"
         "/alert BTCUSDT 60000 [above|below] — narx ogohlantirishi\n"
         "/alerts — faol ogohlantirishlar\n"
@@ -789,6 +811,31 @@ async def scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("\n".join(lines))
 
 @owner_only
+async def compare_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    args = [a.upper() for a in (context.args or [])]
+    if len(args) != 2 or not all(SYMBOL_RE.fullmatch(a) for a in args):
+        await update.message.reply_text("Foydalanish: /compare BTCUSDT ETHUSDT"); return
+    if args[0] == args[1]:
+        await update.message.reply_text("Ikki xil juftlik kiriting."); return
+    await update.message.reply_text("⏳ Solishtirilmoqda...")
+    lines = ["⚖️ Ta'limiy solishtirish (savdo signali emas)"]
+    for symbol in args:
+        try:
+            _, data = await asyncio.to_thread(analyze, symbol)
+            if data is None:
+                lines.append(f"• {symbol}: kuzatuv ro'yxatida yo'q")
+                continue
+            lines.append(
+                f"• {symbol}: ${fmt(data['price'])} | {data['consensus']} | "
+                f"4h: {data['timeframes'][2]['status']}"
+            )
+        except (requests.RequestException, ValueError, KeyError, IndexError, RuntimeError, TypeError):
+            logger.exception("Compare failed for %s", symbol)
+            lines.append(f"• {symbol}: ma'lumot olinmadi")
+    lines.append("Batafsil: /check SYMBOL")
+    await update.message.reply_text("\n".join(lines))
+
+@owner_only
 async def learn_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "📘 Qisqa qo'llanma\n• RSI — narx harakati tezligini o'lchaydi; yakka holda qaror bermaydi.\n"
@@ -855,18 +902,26 @@ async def journal_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def monitor_market(context: ContextTypes.DEFAULT_TYPE):
     old_states = context.application.bot_data.setdefault("last_status", {})
+    old_metrics = context.application.bot_data.setdefault("last_metrics", {})
     for symbol in load_watchlist()[:10]:
         try:
             _, data = await asyncio.to_thread(analyze, symbol)
             if data is None:
                 continue
-            state = data["timeframes"][2]["status"]
+            four_h = data["timeframes"][2]
+            state = four_h["status"]
+            metrics = four_h.get("metrics")
             old = old_states.get(symbol)
+            prev_metrics = old_metrics.get(symbol)
             old_states[symbol] = state
+            if metrics:
+                old_metrics[symbol] = metrics
             if old is not None and old != state:
+                reasons = "; ".join(explain_change(prev_metrics, metrics))
                 msg = (
                     f"🔔 {symbol}: 4 soatlik kuzatuv holati o'zgardi: "
-                    f"{old} → {state}. Bu savdo signali emas; /check {symbol}"
+                    f"{old} → {state}.\nSabab: {reasons}\n"
+                    f"Bu savdo signali emas; /check {symbol}"
                 )
                 await context.bot.send_message(chat_id=OWNER_CHAT_ID, text=msg)
         except (requests.RequestException, ValueError, KeyError, IndexError, RuntimeError, TypeError):
@@ -1055,7 +1110,7 @@ def main():
         ("scan", scan_command), ("learn", learn_command),
         ("add", add_command), ("remove", remove_command), ("alert", alert_command),
         ("alerts", alerts_command), ("cancel", cancel_command), ("time", time_command),
-        ("data", data_command), ("journal", journal_command), ("backtest", backtest_command),
+        ("data", data_command), ("journal", journal_command), ("backtest", backtest_command), ("compare", compare_command),
     ]: app.add_handler(CommandHandler(command, handler))
     if app.job_queue:
         app.job_queue.run_repeating(monitor_market, interval=600, first=60, name="market-monitor")
