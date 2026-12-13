@@ -689,12 +689,12 @@ async def tavsiya_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             _, data = await asyncio.to_thread(analyze, symbol)
             consensus = data.get("consensus") if data else None
-            normalized = data.get("normalized") if data else None
-            if normalized is None:
+            label = (consensus or "").lower()
+            if not data or "ma’lumot yetarli emas" in label or "xulosa yo‘q" in label:
                 state = "KUTISH — ma’lumot yetarli emas"
-            elif normalized >= 10:
+            elif "ko‘tarilish" in label or "ko'tarilish" in label:
                 state = "TA’LIMIY IJOBIY SENARIY (tasdiqlanmagan)"
-            elif normalized <= -10:
+            elif "pasayish" in label:
                 state = "TA’LIMIY SALBIY SENARIY (tasdiqlanmagan)"
             else:
                 state = "KUTISH — yo‘nalish aralash"
