@@ -733,9 +733,10 @@ async def time_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"Hozirgi kunlik hisobot vaqti: {current} (Toshkent). O'zgartirish: /time 09:30")
         return
     set_setting("daily_report_time", context.args[0])
+    if context.application.job_queue:
+        schedule_daily_report(context.application.job_queue, context.args[0])
     await update.message.reply_text(
-        f"Kunlik hisobot vaqti {context.args[0]} (Toshkent) qilib saqlandi. "
-        "Yangi vaqt bot qayta ishga tushganda qo'llanadi."
+        f"Kunlik hisobot vaqti {context.args[0]} (Toshkent) qilib saqlandi va darhol qo'llandi."
     )
 
 @owner_only
@@ -761,7 +762,7 @@ async def check_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         status = getattr(getattr(exc, "response", None), "status_code", None)
         logger.exception("Market API request failed for %s; HTTP=%s", symbol, status)
         await update.message.reply_text("Bozor ma'lumotlari vaqtincha olinmadi. Texnik sabab logga yozildi.")
-    except (ValueError, KeyError, IndexError):
+    except (ValueError, KeyError, IndexError, RuntimeError):
         logger.exception("Analysis failed for %s", symbol)
         await update.message.reply_text("Tahlilni hisoblashda xatolik yuz berdi.")
 
@@ -775,7 +776,7 @@ async def scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             report, _ = await asyncio.to_thread(analyze, symbol)
             await update.message.reply_text(report)
-        except (requests.RequestException, ValueError, KeyError, IndexError):
+        except (requests.RequestException, ValueError, KeyError, IndexError, RuntimeError):
             logger.exception("Scan analysis failed for %s", symbol)
             await update.message.reply_text(f"{symbol}: ma'lumot olinmadi yoki tahlil xatosi.")
 
@@ -832,7 +833,7 @@ async def journal_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         text = "\n".join(f"#{e['id']} {e['created_at']} {e['symbol'] or '-'}: {e['note']}" for e in entries)
         await update.message.reply_text(text); return
     first = context.args[0].upper()
-    if SYMBOL_RE.fullmatch(first):
+    if first in COIN_IDS:
         symbol, note = first, " ".join(context.args[1:]).strip()
     else:
         symbol, note = None, " ".join(context.args).strip()
@@ -849,6 +850,8 @@ async def monitor_market(context: ContextTypes.DEFAULT_TYPE):
     for symbol in load_watchlist()[:10]:
         try:
             _, data = await asyncio.to_thread(analyze, symbol)
+            if data is None:
+                continue
             state = data["timeframes"][2]["status"]
             old = old_states.get(symbol)
             old_states[symbol] = state
@@ -858,7 +861,7 @@ async def monitor_market(context: ContextTypes.DEFAULT_TYPE):
                     f"{old} → {state}. Bu savdo signali emas; /check {symbol}"
                 )
                 await context.bot.send_message(chat_id=OWNER_CHAT_ID, text=msg)
-        except (requests.RequestException, ValueError, KeyError, IndexError):
+        except (requests.RequestException, ValueError, KeyError, IndexError, RuntimeError, TypeError):
             logger.exception("Monitor could not analyze %s", symbol)
 
     for alert in list_alerts():
@@ -1017,11 +1020,23 @@ async def backtest_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+DAILY_JOB_NAME = "daily-report"
+
+def schedule_daily_report(job_queue, hhmm):
+    hour, minute = map(int, hhmm.split(":"))
+    for job in job_queue.get_jobs_by_name(DAILY_JOB_NAME):
+        job.schedule_removal()
+    job_queue.run_daily(daily_report, time=time(hour, minute, tzinfo=TASHKENT), name=DAILY_JOB_NAME)
+
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    logger.error("Unhandled bot error", exc_info=context.error)
+
 def main():
     init_db()
     token = os.getenv("BOT_TOKEN")
     if not token: raise RuntimeError("BOT_TOKEN environment variable is required")
     app = Application.builder().token(token).build()
+    app.add_error_handler(error_handler)
     for command, handler in [
         ("start", start), ("help", help_command), ("list", list_command), ("check", check_command),
         ("scan", scan_command), ("learn", learn_command),
@@ -1031,11 +1046,7 @@ def main():
     ]: app.add_handler(CommandHandler(command, handler))
     if app.job_queue:
         app.job_queue.run_repeating(monitor_market, interval=600, first=60, name="market-monitor")
-        daily_hhmm = get_setting("daily_report_time", "08:00")
-        daily_hour, daily_minute = map(int, daily_hhmm.split(":"))
-        app.job_queue.run_daily(
-            daily_report, time=time(daily_hour, daily_minute, tzinfo=TASHKENT), name="daily-report"
-        )
+        schedule_daily_report(app.job_queue, get_setting("daily_report_time", "08:00"))
     else: logger.error("JobQueue unavailable; scheduled reports disabled")
     port = int(os.getenv("PORT", "10000"))
     server = HTTPServer(("0.0.0.0", port), HealthHandler)
