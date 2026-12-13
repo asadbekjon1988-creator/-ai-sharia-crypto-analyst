@@ -664,6 +664,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/remove DOGEUSDT — ro'yxatdan olib tashlash\n"
         "/check BTCUSDT — bitta juftlik hisoboti\n"
         "/compare BTCUSDT ETHUSDT — ikki juftlikni solishtirish\n"
+        "/whitelist — tasdiqlangan Sharia ro'yxati\n"
         "/scan — ro'yxatdagi barcha juftliklar\n"
         "/alert BTCUSDT 60000 [above|below] — narx ogohlantirishi\n"
         "/alerts — faol ogohlantirishlar\n"
@@ -835,6 +836,30 @@ async def compare_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lines.append("Batafsil: /check SYMBOL")
     await update.message.reply_text("\n".join(lines))
 
+WHITELIST_FILE = Path(__file__).with_name("sharia_whitelist.json")
+
+@owner_only
+async def whitelist_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        data = json.loads(WHITELIST_FILE.read_text(encoding="utf-8"))
+        assets = data.get("assets", []) if isinstance(data, dict) else []
+    except (OSError, json.JSONDecodeError):
+        await update.message.reply_text("Sharia ro'yxat fayli o'qilmadi."); return
+    reviewed = [a for a in assets if isinstance(a, dict) and a.get("reviewed") is True] if isinstance(assets, list) else []
+    if not reviewed:
+        await update.message.reply_text(
+            "Tasdiqlangan Sharia ro'yxati hozir bo'sh.\n"
+            "Eslatma: bot bu ro'yxatni hali tekshirmaydi, tahlil kuzatuv ro'yxatiga qarab ishlaydi."
+        ); return
+    lines = ["📜 Tasdiqlangan ro'yxat (ta'limiy hujjat, shariat hukmi emas):"]
+    for a in reviewed:
+        lines.append(
+            f"• {a.get('symbol', '?')} | sharh: {a.get('reviewer', '?')} | "
+            f"sana: {a.get('review_date', '?')} | manba: {a.get('source', '?')}"
+        )
+    lines.append("Eslatma: bot bu ro'yxatni hali tekshirmaydi.")
+    await update.message.reply_text("\n".join(lines))
+
 @owner_only
 async def learn_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
@@ -998,6 +1023,38 @@ def build_daily_market_digest():
         logger.exception("Daily digest Fear & Greed unavailable")
         lines.append("• Fear & Greed indeksi vaqtincha olinmadi.")
 
+    try:
+        symbols = get_watchlist()
+        ids = [COIN_IDS[s] for s in symbols if s in COIN_IDS]
+        if ids:
+            response = requests.get(
+                COINGECKO_BASE + "/simple/price",
+                params={"ids": ",".join(ids), "vs_currencies": "usd", "include_24hr_change": "true"},
+                headers=_coingecko_headers(), timeout=15,
+            )
+            response.raise_for_status()
+            prices = response.json()
+            movers = []
+            for symbol in symbols:
+                item = prices.get(COIN_IDS.get(symbol, ""), {}) if isinstance(prices, dict) else {}
+                change = item.get("usd_24h_change") if isinstance(item, dict) else None
+                if isinstance(change, (int, float)):
+                    movers.append((symbol, change))
+            gainers = sorted([m for m in movers if m[1] > 0], key=lambda x: -x[1])[:2]
+            losers = sorted([m for m in movers if m[1] < 0], key=lambda x: x[1])[:2]
+            lines.append("")
+            lines.append("📈 Kuzatuv ro'yxati (24 soat):")
+            for s, c in gainers:
+                lines.append(f"• ▲ {s}: {c:+.2f}%")
+            for s, c in losers:
+                lines.append(f"• ▼ {s}: {c:+.2f}%")
+            if not gainers and not losers:
+                lines.append("• Kuzatuv ro'yxatida aniq o'zgarish yo'q")
+    except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+        logger.exception("Daily digest watchlist movers unavailable")
+        lines.append("")
+        lines.append("• Kuzatuv ro'yxati o'zgarishi vaqtincha olinmadi.")
+
     lines.append("")
     lines.append("Bu raqamlar umumiy bozor konteksti; al/sot tavsiyasi yoki shariat tasdig'i emas.")
     return "\n".join(lines)
@@ -1110,7 +1167,7 @@ def main():
         ("scan", scan_command), ("learn", learn_command),
         ("add", add_command), ("remove", remove_command), ("alert", alert_command),
         ("alerts", alerts_command), ("cancel", cancel_command), ("time", time_command),
-        ("data", data_command), ("journal", journal_command), ("backtest", backtest_command), ("compare", compare_command),
+        ("data", data_command), ("journal", journal_command), ("backtest", backtest_command), ("compare", compare_command), ("whitelist", whitelist_command),
     ]: app.add_handler(CommandHandler(command, handler))
     if app.job_queue:
         app.job_queue.run_repeating(monitor_market, interval=600, first=60, name="market-monitor")
