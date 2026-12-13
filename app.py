@@ -681,7 +681,6 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/help — yordam"
     )
 
-@owner_only
 def format_tavsiya_scenario(symbol, data):
     price = data.get("price")
     score = data.get("normalized")
