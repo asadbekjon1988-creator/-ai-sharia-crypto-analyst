@@ -7,8 +7,8 @@ import asyncio
 import json, logging, os, re, threading
 import requests
 import psycopg
-from telegram import Update
-from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram import Update, ReplyKeyboardMarkup
+from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -654,7 +654,8 @@ def analyze(symbol):
     return report, {'timeframes': timeframes, 'consensus': consensus_result['consensus'], 'price': spot}
 @owner_only
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Assalomu alaykum! AI Sharia Crypto Analyst. Bot spot bozorini ta'limiy tahlil qiladi, savdo bajarmaydi. /help")
+    keyboard = ReplyKeyboardMarkup([["📌 Tavsiya"], ["📊 Tahlil", "📋 Ro‘yxat"]], resize_keyboard=True)
+    await update.message.reply_text("Assalomu alaykum! AI Sharia Crypto Analyst. Bot spot bozorini ta’limiy tahlil qiladi, savdo bajarmaydi. Tugmalardan foydalaning yoki /help buyrug‘ini yuboring.", reply_markup=keyboard)
 
 @owner_only
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -675,6 +676,42 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/learn — indikatorlar haqida qisqa qo'llanma\n"
         "/help — yordam"
     )
+
+@owner_only
+async def tavsiya_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    symbols = await asyncio.to_thread(get_watchlist)
+    if not symbols:
+        await update.message.reply_text("Kuzatuv ro‘yxati bo‘sh. Avval /add BTCUSDT kabi juftlik qo‘shing.")
+        return
+    await update.message.reply_text("⏳ Kuzatuvdagi aktivlarning ta’limiy holati tekshirilmoqda...")
+    lines = ["📌 TAVSIYA — TA’LIMIY KUZATUV XULOSASI", ""]
+    for symbol in symbols[:8]:
+        try:
+            _, data = await asyncio.to_thread(analyze, symbol)
+            consensus = data.get("consensus") if data else None
+            normalized = data.get("normalized") if data else None
+            if normalized is None:
+                state = "KUTISH — ma’lumot yetarli emas"
+            elif normalized >= 10:
+                state = "TA’LIMIY IJOBIY SENARIY (tasdiqlanmagan)"
+            elif normalized <= -10:
+                state = "TA’LIMIY SALBIY SENARIY (tasdiqlanmagan)"
+            else:
+                state = "KUTISH — yo‘nalish aralash"
+            lines.append(f"• {symbol}: {state}\n  Kelishuv: {consensus or 'aniqlanmadi'}")
+        except (requests.RequestException, ValueError, KeyError, IndexError, RuntimeError, TypeError):
+            logger.exception("Tavsiya button analysis failed for %s", symbol)
+            lines.append(f"• {symbol}: KUTISH — ma’lumot olinmadi")
+    lines.extend(["", "Bu shaxsiy savdo tavsiyasi emas; virtual/ta’limiy xulosa. Shariat muvofiqligi avtomatik tasdiqlanmagan.", "Bitta aktiv bo‘yicha batafsil: /check BTCUSDT"])
+    await update.message.reply_text("\n".join(lines))
+
+@owner_only
+async def tahlil_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("Batafsil tahlil uchun juftlik yuboring: /check BTCUSDT")
+
+@owner_only
+async def ro_yxat_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await list_command(update, context)
 
 @owner_only
 async def add_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1245,6 +1282,9 @@ def main():
         ("alerts", alerts_command), ("cancel", cancel_command), ("time", time_command),
         ("data", data_command), ("journal", journal_command), ("backtest", backtest_command), ("compare", compare_command), ("whitelist", whitelist_command),
     ]: app.add_handler(CommandHandler(command, handler))
+    app.add_handler(MessageHandler(filters.Regex("^📌 Tavsiya$"), tavsiya_button))
+    app.add_handler(MessageHandler(filters.Regex("^📊 Tahlil$"), tahlil_button))
+    app.add_handler(MessageHandler(filters.Regex("^📋 Ro‘yxat$"), ro_yxat_button))
     if app.job_queue:
         app.job_queue.run_repeating(monitor_market, interval=600, first=60, name="market-monitor")
         _now = datetime.now(timezone.utc)
