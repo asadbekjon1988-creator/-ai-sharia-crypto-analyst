@@ -6,6 +6,7 @@ or produce personal trading instructions. Results are historical and not
 predictive. Uses OKX public spot market data.
 """
 import argparse
+import statistics
 import time
 import requests
 
@@ -82,6 +83,8 @@ def rsi(values, period=14):
     return out
 
 
+FEE_PCT = 0.2  # round-trip fee in percent, applied to bullish-signal trades
+
 def run_backtest(rows):
     closes = [r["close"] for r in rows]
     e20, e50, e12, e26 = (ema(closes, p) for p in (20, 50, 12, 26))
@@ -92,9 +95,12 @@ def run_backtest(rows):
     hist = [None if macd_line[i] is None or signal_line[i] is None else macd_line[i] - signal_line[i] for i in range(len(rows))]
     rs = rsi(closes)
     evaluated = correct = bullish = bearish = neutral = 0
+    bull_gross, bull_net, all_moves = [], [], []
     for i in range(1, len(rows) - 1):
         if any(x[i] is None for x in (e20, e50, hist, rs)):
             continue
+        move = (closes[i + 1] / closes[i] - 1) * 100
+        all_moves.append(move)
         score = (1 if e20[i] > e50[i] else -1)
         score += 1 if closes[i] > e20[i] else -1
         score += 1 if hist[i] > 0 else -1
@@ -102,13 +108,15 @@ def run_backtest(rows):
         if score >= 2:
             predicted = 1
             bullish += 1
+            bull_gross.append(move)
+            bull_net.append(move - FEE_PCT)
         elif score <= -2:
             predicted = -1
             bearish += 1
         else:
             neutral += 1
             continue
-        actual = 1 if closes[i+1] > closes[i] else -1
+        actual = 1 if closes[i + 1] > closes[i] else -1
         evaluated += 1
         if predicted == actual:
             correct += 1
@@ -117,6 +125,9 @@ def run_backtest(rows):
         "candles": len(rows), "evaluated": evaluated, "bullish": bullish,
         "bearish": bearish, "neutral": neutral, "correct": correct,
         "directional_accuracy_pct": accuracy,
+        "bull_avg_gross_pct": statistics.mean(bull_gross) if bull_gross else None,
+        "bull_avg_net_pct": statistics.mean(bull_net) if bull_net else None,
+        "all_avg_pct": statistics.mean(all_moves) if all_moves else None,
     }
 
 
