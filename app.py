@@ -590,7 +590,7 @@ def build_extra_context(symbol, last_price):
             out.append("Qo'shimcha ma'lumotning bir qismi vaqtincha olinmadi.")
     return "\n".join(out)
 
-BINANCE_BASE = "https://api.binance.com"
+BINANCE_BASE = "https://data-api.binance.vision"  # public market data mirror (api.binance.com blocks US IPs)
 
 def get_binance_spot_price(symbol):
     """Binance public spot ticker; retrieval timestamp helps estimate cache age."""
