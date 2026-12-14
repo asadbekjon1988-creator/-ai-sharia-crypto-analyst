@@ -540,17 +540,6 @@ def okx_volume_context(symbol, bar="4H"):
     move = "ko'tarildi" if float(last[4]) >= float(last[1]) else "tushdi"
     return f"Hajm ({bar}): oxirgi yopilgan shamda narx {move}, hajm 20 shamlik o'rtachaning {ratio:.2f} barobari (${vol_last:,.0f})."
 
-def okx_derivatives_context(symbol):
-    swap = okx_symbol(symbol) + "-SWAP"
-    funding = cached_get(("okx_funding", symbol), PRICE_CACHE_SECONDS,
-                         lambda: _okx_get("/public/funding-rate", {"instId": swap}))
-    rate = float(funding[0]["fundingRate"]) * 100
-    oi = cached_get(("okx_oi", symbol), PRICE_CACHE_SECONDS,
-                    lambda: _okx_get("/public/open-interest", {"instType": "SWAP", "instId": swap}))
-    oi_usd = float(oi[0]["oiUsd"])
-    return (f"Funding rate (OKX SWAP): {rate:.4f}%, open interest: ${oi_usd:,.0f}. "
-            "Musbat funding long pozitsiyalar short tomonga to'lov qilishini, manfiysi aksini anglatadi. Bu kuzatuv ma'lumoti.")
-
 def okx_orderbook_context(symbol, depth=20):
     inst = okx_symbol(symbol)
     data = cached_get(("okx_book", symbol), 60,
@@ -589,7 +578,6 @@ def support_resistance_context(symbol, last_price):
 def build_extra_context(symbol, last_price):
     checks = [
         lambda: okx_volume_context(symbol),
-        lambda: okx_derivatives_context(symbol),
         lambda: okx_orderbook_context(symbol),
         lambda: support_resistance_context(symbol, last_price),
     ]
@@ -629,6 +617,7 @@ def get_binance_spot_price(symbol):
 def validate_market_inputs(symbol, spot, spot_age, consensus_result):
     """CoinGecko, OKX va Binance spot narxlarini hamda timeframe sifatini tekshiradi."""
     issues = []
+    warnings = []
     if spot_age is None or spot_age > 15 * 60:
         issues.append("CoinGecko joriy narxi eskirgan")
 
@@ -666,7 +655,7 @@ def validate_market_inputs(symbol, spot, spot_age, consensus_result):
             if discrepancies["OKX/Binance"] > 1.0:
                 issues.append(f"OKX/Binance narx farqi {discrepancies['OKX/Binance']:.2f}% (chegara 1.00%)")
     except Exception as exc:
-        issues.append(f"Binance joriy narxini tasdiqlab bo'lmadi: {exc}")
+        warnings.append(f"Binance joriy narxini tasdiqlab bo'lmadi: {exc}")
 
     details = consensus_result.get("details", {})
     valid = [details.get(tf, {}).get("score") for tf in ("15m", "1h", "4h", "1d")]
@@ -691,6 +680,7 @@ def validate_market_inputs(symbol, spot, spot_age, consensus_result):
         "okx_price": okx_price,
         "binance_price": binance_price,
         "discrepancies": discrepancies,
+        "warnings": warnings,
     }
 
 def analyze(symbol, include_extra=True):
@@ -734,12 +724,19 @@ def analyze(symbol, include_extra=True):
         "\n🛡 Ma'lumot tekshiruvi: " + ("O'TDI" if validation["valid"] else "O'TMADI — ssenariy bekor qilinadi")
         + "\n• Timeframe mosligi: " + validation["alignment"]
         + ("\n• Tekshiruv izohi: " + "; ".join(validation["issues"]) if validation["issues"] else "")
+        + ("\n• Ogohlantirish: " + "; ".join(validation.get("warnings", [])) if validation.get("warnings") else "")
     )
+    okx_p = validation.get("okx_price")
+    bin_p = validation.get("binance_price")
+    okx_text = "$" + fmt(okx_p) if okx_p is not None else "aniqlanmadi"
+    bin_text = "$" + fmt(bin_p) if bin_p is not None else "aniqlanmadi"
+    disc = validation.get("discrepancies") or {}
+    disc_text = ", ".join(f"{name} {value:.3f}%" for name, value in disc.items())
     report = (
         f'📊 {symbol} — spot bozorining ta’limiy kuzatuvi\n\n'
         f'💵 CoinGecko joriy narxi: ${fmt(spot)}\n'
-        f'💵 OKX spot narxi: ${fmt(validation[\"okx_price\"])} | Binance spot narxi: ${fmt(validation[\"binance_price\"])}\n'
-        + (f'📏 Narx farqlari: ' + ', '.join(f'{name} {value:.3f}%' for name, value in validation.get('discrepancies', {}).items()) + '\\n' if validation.get('discrepancies') else '')
+        f'💵 OKX spot narxi: {okx_text} | Binance spot narxi: {bin_text}\n'
+        + (f'📏 Narx farqlari: {disc_text}\n' if disc else '')
         + f'🕒 Manba yangilangan vaqt (Toshkent): {updated_text}\n'
         f'⌛ Ma’lumot yoshi: {age_text}\n\n'
         + '\n\n'.join(item['details'] for item in timeframes) + '\n\n'
@@ -787,7 +784,7 @@ def calculate_virtual_outcomes(entry, stop, tp1, tp2, trend, capital=100.0):
         raise ValueError("VIRTUAL_COMMISSION_RATE 0..0.05 oralig'ida bo'lishi kerak")
     if entry <= 0 or capital <= 0:
         raise ValueError("Virtual kapital va kirish narxi musbat bo'lishi kerak")
-    direction = 1.0 if trend == "O‘sish" else -1.0
+    direction = 1.0  # spot rejim: faqat long
     quantity = capital / entry
 
     def outcome(exit_price):
@@ -864,7 +861,7 @@ def format_tavsiya_scenario(symbol, data):
     validation = data.get("validation") or {"valid": False, "issues": ["Majburiy ma'lumot tekshiruvi mavjud emas"], "alignment": "Aniqlanmadi"}
     if (not validation.get("valid") or price is None or score is None
             or data.get("valid_count", 0) != 4 or age is None or age > 900):
-        return (f"📌 {symbol} — TAVSIYA (ta’limiy)\nJoriy narx: " +
+        return (f"📌 {symbol} — TAHLIL (ta’limiy)\nJoriy narx: " +
                 (f"$ {fmt(price)}" if price is not None else "aniqlanmadi") +
                 "\nTrend: Aniqlanmadi\nTrend kuchi: Zaif/ma’lumot yetarli emas\n"
                 "Virtual kirish: —\nStop-Loss: —\nTake-Profit 1: —\nTake-Profit 2: —\n"
@@ -894,20 +891,17 @@ def format_tavsiya_scenario(symbol, data):
         stop = support
         tp1, tp2 = price + risk, price + 2*risk
         status = "KUTISH — ijobiy ta’limiy senariy"
-    elif trend == "Pasayish" and resistance is not None and resistance > price:
-        risk = resistance - price
-        stop = resistance
-        tp1, tp2 = price - risk, price - 2*risk
-        status = "KUTISH — salbiy ta’limiy senariy"
+    # Spot rejim: faqat ko'tarilish (long) senariysi; pasayish trendda short darajalari chiqarilmaydi.
     else:
         risk = None
         stop = tp1 = tp2 = None
-        status = "KUTISH — zonalar/signal mos emas"
+        status = ("KUTISH — pasayish trend: spot rejimida short signal chiqarilmaydi"
+                  if trend == "Pasayish" else "KUTISH — zonalar/signal mos emas")
     def money(v):
         return "$" + fmt(v) if v is not None else "—"
     reason = "4 timeframe tahlili mos kelmoqda." if data.get("valid_count") == 4 and abs(score) >= 10 else "4 timeframe tahlili to‘liq mos emas; ehtiyotkor kuzatuv."
     indicator_explanation = timeframe_explanation(data)
-    return (f"📌 {symbol} — TAVSIYA (ta’limiy)\n"
+    return (f"📌 {symbol} — {'TAVSIYA' if risk is not None else 'TAHLIL'} (ta’limiy)\n"
             f"Joriy narx: {money(price)}\nTrend: {trend}\nTrend kuchi: {strength}\n\n"
             f"Virtual kirish: {money(virtual_entry) if stop is not None else '—'}\n"
             f"Stop-Loss: {money(stop)}\nTake-Profit 1: {money(tp1)}\nTake-Profit 2: {money(tp2)}\n"
@@ -926,7 +920,7 @@ async def tavsiya_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     selected = symbols[:8]
     await update.message.reply_text(
         "⏳ Ta’limiy senariylar hisoblanmoqda: " + ", ".join(selected) +
-        "\nQo‘shimcha orderbook/derivativ so‘rovlari o‘tkazib yuboriladi — natija tezroq kelishi uchun."
+        "\nQo‘shimcha orderbook so‘rovlari o‘tkazib yuboriladi — natija tezroq kelishi uchun."
     )
     completed = 0
     for symbol in selected:
