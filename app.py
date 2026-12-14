@@ -540,17 +540,6 @@ def okx_volume_context(symbol, bar="4H"):
     move = "ko'tarildi" if float(last[4]) >= float(last[1]) else "tushdi"
     return f"Hajm ({bar}): oxirgi yopilgan shamda narx {move}, hajm 20 shamlik o'rtachaning {ratio:.2f} barobari (${vol_last:,.0f})."
 
-def okx_derivatives_context(symbol):
-    swap = okx_symbol(symbol) + "-SWAP"
-    funding = cached_get(("okx_funding", symbol), PRICE_CACHE_SECONDS,
-                         lambda: _okx_get("/public/funding-rate", {"instId": swap}))
-    rate = float(funding[0]["fundingRate"]) * 100
-    oi = cached_get(("okx_oi", symbol), PRICE_CACHE_SECONDS,
-                    lambda: _okx_get("/public/open-interest", {"instType": "SWAP", "instId": swap}))
-    oi_usd = float(oi[0]["oiUsd"])
-    return (f"Funding rate (OKX SWAP): {rate:.4f}%, open interest: ${oi_usd:,.0f}. "
-            "Musbat funding long pozitsiyalar short tomonga to'lov qilishini, manfiysi aksini anglatadi. Bu kuzatuv ma'lumoti.")
-
 def okx_orderbook_context(symbol, depth=20):
     inst = okx_symbol(symbol)
     data = cached_get(("okx_book", symbol), 60,
@@ -589,7 +578,6 @@ def support_resistance_context(symbol, last_price):
 def build_extra_context(symbol, last_price):
     checks = [
         lambda: okx_volume_context(symbol),
-        lambda: okx_derivatives_context(symbol),
         lambda: okx_orderbook_context(symbol),
         lambda: support_resistance_context(symbol, last_price),
     ]
@@ -932,7 +920,7 @@ async def tavsiya_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     selected = symbols[:8]
     await update.message.reply_text(
         "⏳ Ta’limiy senariylar hisoblanmoqda: " + ", ".join(selected) +
-        "\nQo‘shimcha orderbook/derivativ so‘rovlari o‘tkazib yuboriladi — natija tezroq kelishi uchun."
+        "\nQo‘shimcha orderbook so‘rovlari o‘tkazib yuboriladi — natija tezroq kelishi uchun."
     )
     completed = 0
     for symbol in selected:
