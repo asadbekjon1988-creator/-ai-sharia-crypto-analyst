@@ -36,7 +36,7 @@ The bot does not calculate a personal entry price, stop loss, take profit, posit
 - Daily: market digest and technical report at the time set by `/time` (default 08:00 Tashkent).
 
 ## Data and storage
-- Prices and candles: CoinGecko (prices, OHLC) and OKX public API (candles, funding, open interest, order book).
+- Prices and candles: CoinGecko (prices, OHLC) and OKX public API (candles, order book).
 - PostgreSQL stores watchlist, alerts, settings, and journal.
 - `backtest.py` is the backtest used by `/backtest`. `backtest/signal_backtest.py` is a separate script with fee assumptions; it is not connected to the bot.
 
