@@ -854,23 +854,27 @@ def timeframe_explanation(data):
     return "\n".join(out) if out else "• Izoh uchun indikatorlar yetarli emas."
 
 def format_tavsiya_scenario(symbol, data):
+    """Ta'limiy ssenariy: qisqa, o'qilishi oson hisobot. Hisoblash mantiqi o'zgarmagan."""
     price = data.get("price")
     score = data.get("normalized")
     age = data.get("age")
-    consensus = data.get("consensus") or "Aniqlanmadi"
     validation = data.get("validation") or {"valid": False, "issues": ["Majburiy ma'lumot tekshiruvi mavjud emas"], "alignment": "Aniqlanmadi"}
+    age_min = age // 60 if age is not None else "?"
     if (not validation.get("valid") or price is None or score is None
             or data.get("valid_count", 0) != 4 or age is None or age > 900):
-        return (f"📌 {symbol} — TAHLIL (ta’limiy)\nJoriy narx: " +
-                (f"$ {fmt(price)}" if price is not None else "aniqlanmadi") +
-                "\nTrend: Aniqlanmadi\nTrend kuchi: Zaif/ma’lumot yetarli emas\n"
-                "Virtual kirish: —\nStop-Loss: —\nTake-Profit 1: —\nTake-Profit 2: —\n"
-                "Risk/Foyda: —\nHolat: KUTISH\nSupport: —\nResistance: —\n"
-                "Sabab: majburiy tekshiruvdan o'tmadi yoki 4 timeframe yetarli mos emas.\n"
-                f"Tekshiruv: {validation.get('alignment', 'Aniqlanmadi')}\n"
-                + ("Tekshiruv xatolari: " + "; ".join(validation.get("issues", [])) + "\n" if validation.get("issues") else "")
-                + f"Ma’lumot yangiligi: {age // 60 if age is not None else '?'} daqiqa\n"
-                "⚠️ Ta’limiy ssenariy bekor qilindi; narx darajalari chiqarilmadi.")
+        lines = [
+            f"📌 {symbol} — TAHLIL (ta’limiy)",
+            "",
+            f"💰 Narx: {'$' + fmt(price) if price is not None else 'aniqlanmadi'}",
+            "🧭 Holat: KUTISH — tekshiruvdan o'tmadi",
+            f"🛡 Tasdiq: {validation.get('alignment', 'Aniqlanmadi')}",
+        ]
+        if validation.get("issues"):
+            lines.append("⚠️ Sabab: " + "; ".join(validation["issues"]))
+        lines += ["", f"⌛ Ma’lumot yoshi: {age_min} daqiqa", "",
+                  "Ta’limiy ssenariy bekor qilindi; darajalar chiqarilmadi."]
+        return "\n".join(lines)
+
     rows = get_klines(symbol, "4h")
     highs = [float(row[2]) for row in rows]
     lows = [float(row[3]) for row in rows]
@@ -891,25 +895,54 @@ def format_tavsiya_scenario(symbol, data):
         stop = support
         tp1, tp2 = price + risk, price + 2*risk
         status = "KUTISH — ijobiy ta’limiy senariy"
-    # Spot rejim: faqat ko'tarilish (long) senariysi; pasayish trendda short darajalari chiqarilmaydi.
     else:
         risk = None
         stop = tp1 = tp2 = None
         status = ("KUTISH — pasayish trend: spot rejimida short signal chiqarilmaydi"
-                  if trend == "Pasayish" else "KUTISH — zonalar/signal mos emas")
+                  if trend == "Pasayish" else "KUTISH — aniq zona topilmadi")
+
     def money(v):
         return "$" + fmt(v) if v is not None else "—"
-    reason = "4 timeframe tahlili mos kelmoqda." if data.get("valid_count") == 4 and abs(score) >= 10 else "4 timeframe tahlili to‘liq mos emas; ehtiyotkor kuzatuv."
-    indicator_explanation = timeframe_explanation(data)
-    return (f"📌 {symbol} — {'TAVSIYA' if risk is not None else 'TAHLIL'} (ta’limiy)\n"
-            f"Joriy narx: {money(price)}\nTrend: {trend}\nTrend kuchi: {strength}\n\n"
-            f"Virtual kirish: {money(virtual_entry) if stop is not None else '—'}\n"
-            f"Stop-Loss: {money(stop)}\nTake-Profit 1: {money(tp1)}\nTake-Profit 2: {money(tp2)}\n"
-            f"Risk/Foyda: {'1:2 (TP2)' if risk is not None else '—'}\nHolat: {status}\n\n"
-            f"Support: {money(support)}\nResistance: {money(resistance)}\n\n"
-            f"Sabab: {reason}\n🧩 INDIKATORLAR IZOHI:\n{indicator_explanation}\nMa’lumot yangiligi: {age // 60} daqiqa\n"
-            + (format_virtual_results(calculate_virtual_outcomes(virtual_entry, stop, tp1, tp2, trend, 100.0)) if risk is not None else format_virtual_results(None))
-            + "\n⚠️ Bu ta’limiy kuzatuv ssenariysi. Real savdo tavsiyasi emas; shariat mosligi mustaqil tekshiriladi.")
+
+    lines = [
+        f"📌 {symbol} — {'TAVSIYA' if risk is not None else 'TAHLIL'} (ta’limiy)",
+        "",
+        f"💰 Narx: {money(price)}",
+        f"📈 Trend: {trend} · kuchi: {strength}",
+        f"🧭 Holat: {status}",
+        f"🛡 Tasdiq: {validation.get('alignment', 'Aniqlanmadi')}",
+        "",
+    ]
+    if risk is not None:
+        lines += [
+            "🎯 Darajalar (ta’limiy)",
+            f"• Kirish: {money(virtual_entry)}",
+            f"• Stop-Loss: {money(stop)}",
+            f"• TP1: {money(tp1)}",
+            f"• TP2: {money(tp2)}",
+            "• Risk/Foyda: 1:2 (TP2)",
+            "",
+        ]
+    lines += [
+        f"📊 Support: {money(support)} · Resistance: {money(resistance)}",
+        "",
+        "🧩 Indikatorlar",
+        timeframe_explanation(data),
+        "",
+    ]
+    if risk is not None:
+        virtual = calculate_virtual_outcomes(virtual_entry, stop, tp1, tp2, trend, 100.0)
+        lines.append("💵 Virtual hisob (100 USD, komissiya bilan)")
+        for label, key in (("TP1", "tp1"), ("TP2", "tp2"), ("SL", "sl")):
+            item = virtual[key]
+            lines.append(f"• {label}: {item['net']:+.2f}$ → ${item['final_with_fee']:.2f}")
+        lines += ["ℹ️ Spred va slippage hisobga olinmagan.", ""]
+    lines += [
+        f"⌛ Ma’lumot yoshi: {age // 60} daqiqa",
+        "",
+        "⚠️ Ta’limiy kuzatuv. Real savdo tavsiyasi emas; shariat mosligi mustaqil tekshiriladi.",
+    ]
+    return "\n".join(lines)
 
 @owner_only
 async def tavsiya_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
