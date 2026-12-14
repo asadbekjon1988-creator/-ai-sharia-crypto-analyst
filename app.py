@@ -734,6 +734,66 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/help — yordam"
     )
 
+def calculate_virtual_outcomes(entry, stop, tp1, tp2, trend, capital=100.0):
+    """Ta'limiy virtual hisob; real order bajarilmaydi. Komissiya round-trip."""
+    rate = float(os.getenv("VIRTUAL_COMMISSION_RATE", "0.001"))
+    if rate < 0 or rate > 0.05:
+        raise ValueError("VIRTUAL_COMMISSION_RATE 0..0.05 oralig'ida bo'lishi kerak")
+    if entry <= 0 or capital <= 0:
+        raise ValueError("Virtual kapital va kirish narxi musbat bo'lishi kerak")
+    direction = 1.0 if trend == "O‘sish" else -1.0
+    quantity = capital / entry
+
+    def outcome(exit_price):
+        if exit_price is None or exit_price <= 0:
+            return None
+        gross = (exit_price - entry) * quantity * direction
+        entry_fee = capital * rate
+        exit_fee = quantity * exit_price * rate
+        fees = entry_fee + exit_fee
+        net = gross - fees
+        return {
+            "gross": gross, "fees": fees, "net": net,
+            "final_no_fee": capital + gross,
+            "final_with_fee": capital + net,
+            "fee_rate": rate,
+        }
+
+    return {
+        "capital": capital,
+        "tp1": outcome(tp1),
+        "tp2": outcome(tp2),
+        "sl": outcome(stop),
+        "quantity": quantity,
+        "risk_reward": (abs(tp2 - entry) / abs(stop - entry)
+                        if stop is not None and tp2 is not None and stop != entry else None),
+    }
+
+
+def format_virtual_money(value):
+    return f"{value:+.2f} $" if value is not None else "—"
+
+
+def format_virtual_results(results):
+    if not results or results.get("tp1") is None or results.get("tp2") is None or results.get("sl") is None:
+        return ("\n💵 Virtual hisob ($100): hisoblanmadi — ssenariy darajalari to‘liq emas.")
+    rate_pct = results["tp1"]["fee_rate"] * 100
+    lines = [
+        "\n💵 VIRTUAL HISOB (standart kapital: $100; real savdo emas)",
+        f"Komissiya stavkasi: {rate_pct:.3f}% har bir tomon uchun (kirish + chiqish)",
+    ]
+    for label, key in (("TP1", "tp1"), ("TP2", "tp2"), ("SL", "sl")):
+        item = results[key]
+        lines.extend([
+            f"• {label} — komissiyasiz natija: foyda/zarar {format_virtual_money(item['gross'])}; yakuniy summa {item['final_no_fee']:.2f} $",
+            f"• {label} — komissiya: {item['fees']:.2f} $; komissiyali foyda/zarar {format_virtual_money(item['net'])}; yakuniy summa {item['final_with_fee']:.2f} $",
+        ])
+    rr = results.get("risk_reward")
+    lines.append(f"Risk/Foyda nisbati: 1:{rr:.2f} (TP2)" if rr is not None else "Risk/Foyda nisbati: —")
+    lines.append("⚠️ Virtual matematik misol; narx ijrosi, slippage va real natijani kafolatlamaydi.")
+    return "\n".join(lines)
+
+
 def format_tavsiya_scenario(symbol, data):
     price = data.get("price")
     score = data.get("normalized")
@@ -791,7 +851,8 @@ def format_tavsiya_scenario(symbol, data):
             f"Risk/Foyda: {'1:2 (TP2)' if risk is not None else '—'}\nHolat: {status}\n\n"
             f"Support: {money(support)}\nResistance: {money(resistance)}\n\n"
             f"Sabab: {reason}\nMa’lumot yangiligi: {age // 60} daqiqa\n"
-            "⚠️ Bu ta’limiy kuzatuv ssenariysi. Real savdo tavsiyasi emas; shariat mosligi mustaqil tekshiriladi.")
+            + (format_virtual_results(calculate_virtual_outcomes(virtual_entry, stop, tp1, tp2, trend, 100.0)) if risk is not None else format_virtual_results(None))
+            + "\n⚠️ Bu ta’limiy kuzatuv ssenariysi. Real savdo tavsiyasi emas; shariat mosligi mustaqil tekshiriladi.")
 
 @owner_only
 async def tavsiya_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
