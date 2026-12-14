@@ -775,24 +775,40 @@ def format_virtual_money(value):
 
 
 def format_virtual_results(results):
-    if not results or results.get("tp1") is None or results.get("tp2") is None or results.get("sl") is None:
-        return ("\n💵 Virtual hisob ($100): hisoblanmadi — ssenariy darajalari to‘liq emas.")
+    """Ixcham va o'qilishi oson virtual PnL hisoboti."""
+    if not results or any(results.get(k) is None for k in ("tp1", "tp2", "sl")):
+        return "\\n💵 VIRTUAL NATIJA: hisoblanmadi — darajalar to'liq emas."
     rate_pct = results["tp1"]["fee_rate"] * 100
-    lines = [
-        "\n💵 VIRTUAL HISOB (standart kapital: $100; real savdo emas)",
-        f"Komissiya stavkasi: {rate_pct:.3f}% har bir tomon uchun (kirish + chiqish)",
-    ]
-    for label, key in (("TP1", "tp1"), ("TP2", "tp2"), ("SL", "sl")):
+    capital = results["capital"]
+    lines = ["\\n━━━━━━━━━━━━━━━━━━", "💵 VIRTUAL HISOB-KITOB",
+             f"Boshlang'ich kapital: USD {capital:.2f}",
+             f"Komissiya: {rate_pct:.3f}% kirish + {rate_pct:.3f}% chiqish",
+             "", "Natija | Sof PnL | Yakuniy kapital"]
+    for label, key in (("🎯 TP1", "tp1"), ("🏁 TP2", "tp2"), ("🛑 SL", "sl")):
         item = results[key]
-        lines.extend([
-            f"• {label} — komissiyasiz natija: foyda/zarar {format_virtual_money(item['gross'])}; yakuniy summa {item['final_no_fee']:.2f} $",
-            f"• {label} — komissiya: {item['fees']:.2f} $; komissiyali foyda/zarar {format_virtual_money(item['net'])}; yakuniy summa {item['final_with_fee']:.2f} $",
-        ])
+        pnl_pct = item["net"] / capital * 100
+        lines.append(f"{label} | {format_virtual_money(item['net'])} ({pnl_pct:+.2f}%) | USD {item['final_with_fee']:.2f}")
+        lines.append(f"   Komissiya: USD {item['fees']:.2f}")
     rr = results.get("risk_reward")
-    lines.append(f"Risk/Foyda nisbati: 1:{rr:.2f} (TP2)" if rr is not None else "Risk/Foyda nisbati: —")
-    lines.append("⚠️ Virtual matematik misol; narx ijrosi, slippage va real natijani kafolatlamaydi.")
-    return "\n".join(lines)
+    lines.extend(["", f"Risk/Foyda (TP2): 1:{rr:.2f}" if rr is not None else "Risk/Foyda: —",
+                  "ℹ️ Nazariy hisob: spread/slippage/ijro farqi kiritilmagan.",
+                  "Real savdo emas; foyda kafolati yoki shaxsiy tavsiya emas.", "━━━━━━━━━━━━━━━━━━"])
+    return "\\n".join(lines)
 
+def timeframe_explanation(data):
+    """Mavjud indikatorlardan daliliy qisqa izoh; AI uydirmasi yo'q."""
+    out = []
+    for item in data.get("timeframes") or []:
+        m = item.get("metrics") or {}; tf = item.get("interval", "?")
+        close, e20, e50, rsi_v, hist = (m.get(k) for k in ("close", "ema20", "ema50", "rsi", "macd_hist"))
+        if None in (close, e20, e50, rsi_v, hist):
+            out.append(f"• {tf}: indikatorlar to'liq emas"); continue
+        trend = "narx EMA20/50 dan yuqori" if close > e20 and close > e50 else ("narx EMA20/50 dan past" if close < e20 and close < e50 else "narx EMA chiziqlari oralig'ida/aralash")
+        ema = "EMA20 > EMA50" if e20 > e50 else ("EMA20 < EMA50" if e20 < e50 else "EMA20 = EMA50")
+        macd = "MACD histogram musbat" if hist > 0 else ("MACD histogram manfiy" if hist < 0 else "MACD histogram nol")
+        rsi = "RSI 70+ yuqori zona" if rsi_v >= 70 else ("RSI 30− past zona" if rsi_v <= 30 else f"RSI {rsi_v:.1f} — neytral oralig'")
+        out.append(f"• {tf}: {trend}; {ema}; {macd}; {rsi}.")
+    return "\\n".join(out) if out else "• Izoh uchun indikatorlar yetarli emas."
 
 def format_tavsiya_scenario(symbol, data):
     price = data.get("price")
@@ -844,13 +860,14 @@ def format_tavsiya_scenario(symbol, data):
     def money(v):
         return "$" + fmt(v) if v is not None else "—"
     reason = "4 timeframe tahlili mos kelmoqda." if data.get("valid_count") == 4 and abs(score) >= 10 else "4 timeframe tahlili to‘liq mos emas; ehtiyotkor kuzatuv."
+    indicator_explanation = timeframe_explanation(data)
     return (f"📌 {symbol} — TAVSIYA (ta’limiy)\n"
             f"Joriy narx: {money(price)}\nTrend: {trend}\nTrend kuchi: {strength}\n\n"
             f"Virtual kirish: {money(virtual_entry) if stop is not None else '—'}\n"
             f"Stop-Loss: {money(stop)}\nTake-Profit 1: {money(tp1)}\nTake-Profit 2: {money(tp2)}\n"
             f"Risk/Foyda: {'1:2 (TP2)' if risk is not None else '—'}\nHolat: {status}\n\n"
             f"Support: {money(support)}\nResistance: {money(resistance)}\n\n"
-            f"Sabab: {reason}\nMa’lumot yangiligi: {age // 60} daqiqa\n"
+            f"Sabab: {reason}\\n🧩 INDIKATORLAR IZOHI:\\n{indicator_explanation}\\nMa’lumot yangiligi: {age // 60} daqiqa\\n"
             + (format_virtual_results(calculate_virtual_outcomes(virtual_entry, stop, tp1, tp2, trend, 100.0)) if risk is not None else format_virtual_results(None))
             + "\n⚠️ Bu ta’limiy kuzatuv ssenariysi. Real savdo tavsiyasi emas; shariat mosligi mustaqil tekshiriladi.")
 
