@@ -735,11 +735,17 @@ def analyze(symbol, include_extra=True):
         + "\n• Timeframe mosligi: " + validation["alignment"]
         + ("\n• Tekshiruv izohi: " + "; ".join(validation["issues"]) if validation["issues"] else "")
     )
+    okx_p = validation.get("okx_price")
+    bin_p = validation.get("binance_price")
+    okx_text = "$" + fmt(okx_p) if okx_p is not None else "aniqlanmadi"
+    bin_text = "$" + fmt(bin_p) if bin_p is not None else "aniqlanmadi"
+    disc = validation.get("discrepancies") or {}
+    disc_text = ", ".join(f"{name} {value:.3f}%" for name, value in disc.items())
     report = (
         f'📊 {symbol} — spot bozorining ta’limiy kuzatuvi\n\n'
         f'💵 CoinGecko joriy narxi: ${fmt(spot)}\n'
-        f'💵 OKX spot narxi: ${fmt(validation[\"okx_price\"])} | Binance spot narxi: ${fmt(validation[\"binance_price\"])}\n'
-        + (f'📏 Narx farqlari: ' + ', '.join(f'{name} {value:.3f}%' for name, value in validation.get('discrepancies', {}).items()) + '\\n' if validation.get('discrepancies') else '')
+        f'💵 OKX spot narxi: {okx_text} | Binance spot narxi: {bin_text}\n'
+        + (f'📏 Narx farqlari: {disc_text}\n' if disc else '')
         + f'🕒 Manba yangilangan vaqt (Toshkent): {updated_text}\n'
         f'⌛ Ma’lumot yoshi: {age_text}\n\n'
         + '\n\n'.join(item['details'] for item in timeframes) + '\n\n'
@@ -787,7 +793,7 @@ def calculate_virtual_outcomes(entry, stop, tp1, tp2, trend, capital=100.0):
         raise ValueError("VIRTUAL_COMMISSION_RATE 0..0.05 oralig'ida bo'lishi kerak")
     if entry <= 0 or capital <= 0:
         raise ValueError("Virtual kapital va kirish narxi musbat bo'lishi kerak")
-    direction = 1.0 if trend == "O‘sish" else -1.0
+    direction = 1.0  # spot rejim: faqat long
     quantity = capital / entry
 
     def outcome(exit_price):
@@ -894,15 +900,12 @@ def format_tavsiya_scenario(symbol, data):
         stop = support
         tp1, tp2 = price + risk, price + 2*risk
         status = "KUTISH — ijobiy ta’limiy senariy"
-    elif trend == "Pasayish" and resistance is not None and resistance > price:
-        risk = resistance - price
-        stop = resistance
-        tp1, tp2 = price - risk, price - 2*risk
-        status = "KUTISH — salbiy ta’limiy senariy"
+    # Spot rejim: faqat ko'tarilish (long) senariysi; pasayish trendda short darajalari chiqarilmaydi.
     else:
         risk = None
         stop = tp1 = tp2 = None
-        status = "KUTISH — zonalar/signal mos emas"
+        status = ("KUTISH — pasayish trend: spot rejimida short signal chiqarilmaydi"
+                  if trend == "Pasayish" else "KUTISH — zonalar/signal mos emas")
     def money(v):
         return "$" + fmt(v) if v is not None else "—"
     reason = "4 timeframe tahlili mos kelmoqda." if data.get("valid_count") == 4 and abs(score) >= 10 else "4 timeframe tahlili to‘liq mos emas; ehtiyotkor kuzatuv."
