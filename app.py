@@ -629,6 +629,7 @@ def get_binance_spot_price(symbol):
 def validate_market_inputs(symbol, spot, spot_age, consensus_result):
     """CoinGecko, OKX va Binance spot narxlarini hamda timeframe sifatini tekshiradi."""
     issues = []
+    warnings = []
     if spot_age is None or spot_age > 15 * 60:
         issues.append("CoinGecko joriy narxi eskirgan")
 
@@ -666,7 +667,7 @@ def validate_market_inputs(symbol, spot, spot_age, consensus_result):
             if discrepancies["OKX/Binance"] > 1.0:
                 issues.append(f"OKX/Binance narx farqi {discrepancies['OKX/Binance']:.2f}% (chegara 1.00%)")
     except Exception as exc:
-        issues.append(f"Binance joriy narxini tasdiqlab bo'lmadi: {exc}")
+        warnings.append(f"Binance joriy narxini tasdiqlab bo'lmadi: {exc}")
 
     details = consensus_result.get("details", {})
     valid = [details.get(tf, {}).get("score") for tf in ("15m", "1h", "4h", "1d")]
@@ -691,6 +692,7 @@ def validate_market_inputs(symbol, spot, spot_age, consensus_result):
         "okx_price": okx_price,
         "binance_price": binance_price,
         "discrepancies": discrepancies,
+        "warnings": warnings,
     }
 
 def analyze(symbol, include_extra=True):
@@ -734,6 +736,7 @@ def analyze(symbol, include_extra=True):
         "\n🛡 Ma'lumot tekshiruvi: " + ("O'TDI" if validation["valid"] else "O'TMADI — ssenariy bekor qilinadi")
         + "\n• Timeframe mosligi: " + validation["alignment"]
         + ("\n• Tekshiruv izohi: " + "; ".join(validation["issues"]) if validation["issues"] else "")
+        + ("\n• Ogohlantirish: " + "; ".join(validation.get("warnings", [])) if validation.get("warnings") else "")
     )
     okx_p = validation.get("okx_price")
     bin_p = validation.get("binance_price")
@@ -870,7 +873,7 @@ def format_tavsiya_scenario(symbol, data):
     validation = data.get("validation") or {"valid": False, "issues": ["Majburiy ma'lumot tekshiruvi mavjud emas"], "alignment": "Aniqlanmadi"}
     if (not validation.get("valid") or price is None or score is None
             or data.get("valid_count", 0) != 4 or age is None or age > 900):
-        return (f"📌 {symbol} — TAVSIYA (ta’limiy)\nJoriy narx: " +
+        return (f"📌 {symbol} — TAHLIL (ta’limiy)\nJoriy narx: " +
                 (f"$ {fmt(price)}" if price is not None else "aniqlanmadi") +
                 "\nTrend: Aniqlanmadi\nTrend kuchi: Zaif/ma’lumot yetarli emas\n"
                 "Virtual kirish: —\nStop-Loss: —\nTake-Profit 1: —\nTake-Profit 2: —\n"
@@ -910,7 +913,7 @@ def format_tavsiya_scenario(symbol, data):
         return "$" + fmt(v) if v is not None else "—"
     reason = "4 timeframe tahlili mos kelmoqda." if data.get("valid_count") == 4 and abs(score) >= 10 else "4 timeframe tahlili to‘liq mos emas; ehtiyotkor kuzatuv."
     indicator_explanation = timeframe_explanation(data)
-    return (f"📌 {symbol} — TAVSIYA (ta’limiy)\n"
+    return (f"📌 {symbol} — {'TAVSIYA' if risk is not None else 'TAHLIL'} (ta’limiy)\n"
             f"Joriy narx: {money(price)}\nTrend: {trend}\nTrend kuchi: {strength}\n\n"
             f"Virtual kirish: {money(virtual_entry) if stop is not None else '—'}\n"
             f"Stop-Loss: {money(stop)}\nTake-Profit 1: {money(tp1)}\nTake-Profit 2: {money(tp2)}\n"
