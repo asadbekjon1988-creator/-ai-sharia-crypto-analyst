@@ -777,10 +777,10 @@ def format_virtual_money(value):
 def format_virtual_results(results):
     """Ixcham va o'qilishi oson virtual PnL hisoboti."""
     if not results or any(results.get(k) is None for k in ("tp1", "tp2", "sl")):
-        return "\\n💵 VIRTUAL NATIJA: hisoblanmadi — darajalar to'liq emas."
+        return "\n💵 VIRTUAL NATIJA: hisoblanmadi — darajalar to'liq emas."
     rate_pct = results["tp1"]["fee_rate"] * 100
     capital = results["capital"]
-    lines = ["\\n━━━━━━━━━━━━━━━━━━", "💵 VIRTUAL HISOB-KITOB",
+    lines = ["\n━━━━━━━━━━━━━━━━━━", "💵 VIRTUAL HISOB-KITOB",
              f"Boshlang'ich kapital: USD {capital:.2f}",
              f"Komissiya: {rate_pct:.3f}% kirish + {rate_pct:.3f}% chiqish",
              "", "Natija | Sof PnL | Yakuniy kapital"]
@@ -793,7 +793,7 @@ def format_virtual_results(results):
     lines.extend(["", f"Risk/Foyda (TP2): 1:{rr:.2f}" if rr is not None else "Risk/Foyda: —",
                   "ℹ️ Nazariy hisob: spread/slippage/ijro farqi kiritilmagan.",
                   "Real savdo emas; foyda kafolati yoki shaxsiy tavsiya emas.", "━━━━━━━━━━━━━━━━━━"])
-    return "\\n".join(lines)
+    return "\n".join(lines)
 
 def timeframe_explanation(data):
     """Mavjud indikatorlardan daliliy qisqa izoh; AI uydirmasi yo'q."""
@@ -808,7 +808,7 @@ def timeframe_explanation(data):
         macd = "MACD histogram musbat" if hist > 0 else ("MACD histogram manfiy" if hist < 0 else "MACD histogram nol")
         rsi = "RSI 70+ yuqori zona" if rsi_v >= 70 else ("RSI 30− past zona" if rsi_v <= 30 else f"RSI {rsi_v:.1f} — neytral oralig'")
         out.append(f"• {tf}: {trend}; {ema}; {macd}; {rsi}.")
-    return "\\n".join(out) if out else "• Izoh uchun indikatorlar yetarli emas."
+    return "\n".join(out) if out else "• Izoh uchun indikatorlar yetarli emas."
 
 def format_tavsiya_scenario(symbol, data):
     price = data.get("price")
@@ -867,7 +867,7 @@ def format_tavsiya_scenario(symbol, data):
             f"Stop-Loss: {money(stop)}\nTake-Profit 1: {money(tp1)}\nTake-Profit 2: {money(tp2)}\n"
             f"Risk/Foyda: {'1:2 (TP2)' if risk is not None else '—'}\nHolat: {status}\n\n"
             f"Support: {money(support)}\nResistance: {money(resistance)}\n\n"
-            f"Sabab: {reason}\\n🧩 INDIKATORLAR IZOHI:\\n{indicator_explanation}\\nMa’lumot yangiligi: {age // 60} daqiqa\\n"
+            f"Sabab: {reason}\n🧩 INDIKATORLAR IZOHI:\n{indicator_explanation}\nMa’lumot yangiligi: {age // 60} daqiqa\n"
             + (format_virtual_results(calculate_virtual_outcomes(virtual_entry, stop, tp1, tp2, trend, 100.0)) if risk is not None else format_virtual_results(None))
             + "\n⚠️ Bu ta’limiy kuzatuv ssenariysi. Real savdo tavsiyasi emas; shariat mosligi mustaqil tekshiriladi.")
 
