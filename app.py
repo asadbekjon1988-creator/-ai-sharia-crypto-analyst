@@ -869,6 +869,9 @@ def format_tavsiya_scenario(symbol, data):
             "🧭 Holat: KUTISH — tekshiruvdan o'tmadi",
             f"🛡 Tasdiq: {validation.get('alignment', 'Aniqlanmadi')}",
         ]
+        lines.append("📐 To'liq timeframe: " + str(data.get("valid_count", 0)) + "/4")
+        lines.append("🧩 Timeframe'lar:")
+        lines.append(timeframe_explanation(data))
         reasons = [i for i in validation.get("issues", []) if i != validation.get("alignment")]
         if reasons:
             lines.append("⚠️ Sabab: " + "; ".join(reasons))
