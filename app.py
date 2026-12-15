@@ -590,30 +590,6 @@ def build_extra_context(symbol, last_price):
             out.append("Qo'shimcha ma'lumotning bir qismi vaqtincha olinmadi.")
     return "\n".join(out)
 
-BINANCE_BASE = "https://data-api.binance.vision"  # public market data mirror (api.binance.com blocks US IPs)
-
-def get_binance_spot_price(symbol):
-    """Binance public spot ticker; retrieval timestamp helps estimate cache age."""
-    if symbol.upper() not in COIN_IDS:
-        raise ValueError("Binance xaritasida aktiv topilmadi")
-    def fetch():
-        response = requests.get(
-            BINANCE_BASE + "/api/v3/ticker/price",
-            params={"symbol": symbol.upper()},
-            timeout=15,
-        )
-        response.raise_for_status()
-        body = response.json()
-        price = float(body.get("price") or 0)
-        if price <= 0:
-            raise ValueError("Binance ticker narxi noto'g'ri")
-        fetched_at = int(datetime.now(timezone.utc).timestamp())
-        return price, fetched_at
-    price, fetched_at = cached_get(("binance_spot", symbol.upper()), 60, fetch)
-    age = max(0, int(datetime.now(timezone.utc).timestamp()) - fetched_at)
-    return price, fetched_at, age
-
-
 def validate_market_inputs(symbol, spot, spot_age, consensus_result):
     """CoinGecko, OKX va Binance spot narxlarini hamda timeframe sifatini tekshiradi."""
     issues = []
@@ -622,7 +598,6 @@ def validate_market_inputs(symbol, spot, spot_age, consensus_result):
         issues.append("CoinGecko joriy narxi eskirgan")
 
     okx_price = None
-    binance_price = None
     discrepancies = {}
     # OKX ticker
     try:
@@ -641,21 +616,6 @@ def validate_market_inputs(symbol, spot, spot_age, consensus_result):
             issues.append(f"CoinGecko/OKX narx farqi {discrepancies['CoinGecko/OKX']:.2f}% (chegara 1.00%)")
     except Exception as exc:
         issues.append(f"OKX joriy narxini tasdiqlab bo'lmadi: {exc}")
-
-    # Binance public spot ticker (local fetch timestamp; API endpoint does not include ticker timestamp)
-    try:
-        binance_price, _, binance_age = get_binance_spot_price(symbol)
-        if binance_age > 120:
-            issues.append(f"Binance ticker cache eskirgan ({binance_age} soniya)")
-        discrepancies["CoinGecko/Binance"] = abs(spot - binance_price) / ((spot + binance_price) / 2) * 100
-        if discrepancies["CoinGecko/Binance"] > 1.0:
-            issues.append(f"CoinGecko/Binance narx farqi {discrepancies['CoinGecko/Binance']:.2f}% (chegara 1.00%)")
-        if okx_price is not None:
-            discrepancies["OKX/Binance"] = abs(okx_price - binance_price) / ((okx_price + binance_price) / 2) * 100
-            if discrepancies["OKX/Binance"] > 1.0:
-                issues.append(f"OKX/Binance narx farqi {discrepancies['OKX/Binance']:.2f}% (chegara 1.00%)")
-    except Exception as exc:
-        warnings.append(f"Binance joriy narxini tasdiqlab bo'lmadi: {exc}")
 
     details = consensus_result.get("details", {})
     valid = [details.get(tf, {}).get("score") for tf in ("15m", "1h", "4h", "1d")]
@@ -678,7 +638,6 @@ def validate_market_inputs(symbol, spot, spot_age, consensus_result):
         "issues": issues,
         "alignment": alignment,
         "okx_price": okx_price,
-        "binance_price": binance_price,
         "discrepancies": discrepancies,
         "warnings": warnings,
     }
@@ -723,19 +682,17 @@ def analyze(symbol, include_extra=True):
     validation_text = (
         "\n🛡 Ma'lumot tekshiruvi: " + ("O'TDI" if validation["valid"] else "O'TMADI — ssenariy bekor qilinadi")
         + "\n• Timeframe mosligi: " + validation["alignment"]
-        + ("\n• Tekshiruv izohi: " + "; ".join(validation["issues"]) if validation["issues"] else "")
+        + ("\n• Tekshiruv izohi: " + "; ".join(i for i in validation["issues"] if i != validation["alignment"]) if any(i != validation["alignment"] for i in validation["issues"]) else "")
         + ("\n• Ogohlantirish: " + "; ".join(validation.get("warnings", [])) if validation.get("warnings") else "")
     )
     okx_p = validation.get("okx_price")
-    bin_p = validation.get("binance_price")
     okx_text = "$" + fmt(okx_p) if okx_p is not None else "aniqlanmadi"
-    bin_text = "$" + fmt(bin_p) if bin_p is not None else "aniqlanmadi"
     disc = validation.get("discrepancies") or {}
     disc_text = ", ".join(f"{name} {value:.3f}%" for name, value in disc.items())
     report = (
         f'📊 {symbol} — spot bozorining ta’limiy kuzatuvi\n\n'
         f'💵 CoinGecko joriy narxi: ${fmt(spot)}\n'
-        f'💵 OKX spot narxi: {okx_text} | Binance spot narxi: {bin_text}\n'
+        f'💵 OKX spot narxi: {okx_text}\n'
         + (f'📏 Narx farqlari: {disc_text}\n' if disc else '')
         + f'🕒 Manba yangilangan vaqt (Toshkent): {updated_text}\n'
         f'⌛ Ma’lumot yoshi: {age_text}\n\n'
@@ -869,8 +826,9 @@ def format_tavsiya_scenario(symbol, data):
             "🧭 Holat: KUTISH — tekshiruvdan o'tmadi",
             f"🛡 Tasdiq: {validation.get('alignment', 'Aniqlanmadi')}",
         ]
-        if validation.get("issues"):
-            lines.append("⚠️ Sabab: " + "; ".join(validation["issues"]))
+        reasons = [i for i in validation.get("issues", []) if i != validation.get("alignment")]
+        if reasons:
+            lines.append("⚠️ Sabab: " + "; ".join(reasons))
         lines += ["", f"⌛ Ma’lumot yoshi: {age_min} daqiqa", "",
                   "Ta’limiy ssenariy bekor qilindi; darajalar chiqarilmadi."]
         return "\n".join(lines)
