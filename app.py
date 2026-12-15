@@ -590,6 +590,34 @@ def build_extra_context(symbol, last_price):
             out.append("Qo'shimcha ma'lumotning bir qismi vaqtincha olinmadi.")
     return "\n".join(out)
 
+COINBASE_BASE = "https://api.exchange.coinbase.com"
+
+def coinbase_product(symbol):
+    base = symbol.upper()
+    if base.endswith("USDT"):
+        base = base[:-4]
+    return base + "-USD"
+
+def get_coinbase_spot_price(symbol):
+    """Coinbase ommaviy ticker (AQSh birjasi, kalit talab qilmaydi)."""
+    product = coinbase_product(symbol)
+    def fetch():
+        response = requests.get(
+            COINBASE_BASE + "/products/" + product + "/ticker",
+            headers={"User-Agent": "sharia-crypto-analyst"},
+            timeout=15,
+        )
+        response.raise_for_status()
+        body = response.json()
+        price = float(body.get("price") or 0)
+        if price <= 0:
+            raise ValueError("Coinbase ticker narxi noto'g'ri")
+        return price, int(datetime.now(timezone.utc).timestamp())
+    price, fetched_at = cached_get(("coinbase_spot", product), 60, fetch)
+    age = max(0, int(datetime.now(timezone.utc).timestamp()) - fetched_at)
+    return price, age
+
+
 def validate_market_inputs(symbol, spot, spot_age, consensus_result):
     """CoinGecko, OKX va Binance spot narxlarini hamda timeframe sifatini tekshiradi."""
     issues = []
@@ -617,6 +645,18 @@ def validate_market_inputs(symbol, spot, spot_age, consensus_result):
     except Exception as exc:
         issues.append(f"OKX joriy narxini tasdiqlab bo'lmadi: {exc}")
 
+    # Coinbase public ticker (AQSh; xato bo'lsa faqat ogohlantirish)
+    coinbase_price = None
+    try:
+        coinbase_price, coinbase_age = get_coinbase_spot_price(symbol)
+        if coinbase_age > 120:
+            issues.append(f"Coinbase ticker cache eskirgan ({coinbase_age} soniya)")
+        discrepancies["CoinGecko/Coinbase"] = abs(spot - coinbase_price) / ((spot + coinbase_price) / 2) * 100
+        if discrepancies["CoinGecko/Coinbase"] > 1.0:
+            issues.append(f"CoinGecko/Coinbase narx farqi {discrepancies['CoinGecko/Coinbase']:.2f}% (chegara 1.00%)")
+    except Exception as exc:
+        warnings.append(f"Coinbase joriy narxini tasdiqlab bo'lmadi: {exc}")
+
     details = consensus_result.get("details", {})
     valid = [details.get(tf, {}).get("score") for tf in ("15m", "1h", "4h", "1d")]
     if consensus_result.get("valid_count") != 4 or any(v is None for v in valid):
@@ -639,6 +679,7 @@ def validate_market_inputs(symbol, spot, spot_age, consensus_result):
         "alignment": alignment,
         "okx_price": okx_price,
         "discrepancies": discrepancies,
+        "coinbase_price": coinbase_price,
         "warnings": warnings,
     }
 
@@ -687,12 +728,14 @@ def analyze(symbol, include_extra=True):
     )
     okx_p = validation.get("okx_price")
     okx_text = "$" + fmt(okx_p) if okx_p is not None else "aniqlanmadi"
+    cb_p = validation.get("coinbase_price")
+    cb_text = "$" + fmt(cb_p) if cb_p is not None else "aniqlanmadi"
     disc = validation.get("discrepancies") or {}
     disc_text = ", ".join(f"{name} {value:.3f}%" for name, value in disc.items())
     report = (
         f'📊 {symbol} — spot bozorining ta’limiy kuzatuvi\n\n'
         f'💵 CoinGecko joriy narxi: ${fmt(spot)}\n'
-        f'💵 OKX spot narxi: {okx_text}\n'
+        f'💵 OKX spot narxi: {okx_text} | Coinbase spot narxi: {cb_text}\n'
         + (f'📏 Narx farqlari: {disc_text}\n' if disc else '')
         + f'🕒 Manba yangilangan vaqt (Toshkent): {updated_text}\n'
         f'⌛ Ma’lumot yoshi: {age_text}\n\n'
