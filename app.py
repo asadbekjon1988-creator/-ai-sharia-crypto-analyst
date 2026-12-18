@@ -1150,6 +1150,9 @@ async def scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if data is None:
                 lines.append(f"• {symbol}: ro'yxatda yo'q")
                 continue
+            if not data.get("validation", {}).get("valid"):
+                lines.append(f"• {symbol}: TAHLIL BEKOR QILINDI — 4 timeframe/manba tekshiruvi o'tmadi")
+                continue
             four_h = data["timeframes"][2]["status"]
             lines.append(f"• {symbol}: {data['consensus']} | 4h: {four_h}")
         except (requests.RequestException, ValueError, KeyError, IndexError, RuntimeError, TypeError):
@@ -1172,6 +1175,9 @@ async def compare_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             _, data = await asyncio.to_thread(analyze, symbol, False)
             if data is None:
                 lines.append(f"• {symbol}: kuzatuv ro'yxatida yo'q")
+                continue
+            if not data.get("validation", {}).get("valid"):
+                lines.append(f"• {symbol}: TAHLIL BEKOR QILINDI — 4 timeframe/manba tekshiruvi o'tmadi")
                 continue
             lines.append(
                 f"• {symbol}: ${fmt(data['price'])} | {data['consensus']} | "
@@ -1355,6 +1361,9 @@ async def monitor_market(context: ContextTypes.DEFAULT_TYPE):
         try:
             _, data = await asyncio.to_thread(analyze, symbol, False)
             if data is None:
+                continue
+            if not data.get("validation", {}).get("valid"):
+                logger.warning("Monitoring scenario skipped for %s: market validation failed", symbol)
                 continue
             four_h = data["timeframes"][2]
             state = four_h["status"]
