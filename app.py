@@ -2,7 +2,7 @@ from datetime import datetime, time, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from zoneinfo import ZoneInfo
-from time import monotonic
+from time import monotonic, sleep
 import asyncio
 import json, logging, os, re, threading
 import requests
@@ -34,6 +34,11 @@ if not DATABASE_URL:
 
 _cache = {}
 _cache_lock = threading.Lock()
+
+# OKX umumiy rate-limit himoyasi: parallel vazifalar so'rovlarni bir vaqtda yubormasin.
+_OKX_REQUEST_INTERVAL = 0.20
+_okx_request_lock = threading.Lock()
+_okx_last_request_at = [0.0]
 
 def cached_get(key, ttl, fetch):
     """Natijani ttl soniyagacha saqlaydi. Xato bo'lsa hech narsa saqlanmaydi."""
@@ -519,12 +524,30 @@ def okx_symbol(symbol):
     return symbol[:-4] + "-USDT" if symbol.endswith("USDT") and len(symbol) > 4 else None
 
 def _okx_get(path, params):
-    response = requests.get(OKX_BASE + path, params=params, timeout=15)
-    response.raise_for_status()
-    body = response.json()
-    if body.get("code") != "0":
-        raise ValueError("OKX javobi: " + str(body.get("msg")))
-    return body.get("data", [])
+    """OKX so'rovlarini navbatlaydi va HTTP 429 bo'lsa ehtiyotkor qayta urinadi."""
+    with _okx_request_lock:
+        for attempt in range(4):
+            wait_for_slot = _OKX_REQUEST_INTERVAL - (monotonic() - _okx_last_request_at[0])
+            if wait_for_slot > 0:
+                sleep(wait_for_slot)
+            response = requests.get(OKX_BASE + path, params=params, timeout=15)
+            _okx_last_request_at[0] = monotonic()
+            if response.status_code == 429 and attempt < 3:
+                retry_after = response.headers.get("Retry-After")
+                try:
+                    delay = float(retry_after) if retry_after else 2 ** attempt
+                except (TypeError, ValueError):
+                    delay = 2 ** attempt
+                delay = min(max(delay, 1.0), 10.0)
+                logger.warning("OKX rate limit (429); retry %s/3 in %.1fs: %s", attempt + 1, delay, path)
+                sleep(delay)
+                continue
+            response.raise_for_status()
+            body = response.json()
+            if body.get("code") != "0":
+                raise ValueError("OKX javobi: " + str(body.get("msg")))
+            return body.get("data", [])
+    raise RuntimeError("OKX so'rovining qayta urinishlari tugadi")
 
 def okx_volume_context(symbol, bar="4H"):
     inst = okx_symbol(symbol)
@@ -629,7 +652,8 @@ def validate_market_inputs(symbol, spot, spot_age, consensus_result):
     discrepancies = {}
     # OKX ticker
     try:
-        ticker = _okx_get("/market/ticker", {"instId": okx_symbol(symbol)})
+        ticker = cached_get(("okx_ticker", symbol), 30,
+                           lambda: _okx_get("/market/ticker", {"instId": okx_symbol(symbol)}))
         if not ticker or not isinstance(ticker[0], dict):
             raise ValueError("OKX ticker javobi bo'sh")
         okx_price = float(ticker[0].get("last") or 0)
@@ -1122,9 +1146,12 @@ async def scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lines = ["📋 Kuzatuv ro'yxati xulosasi (ta'limiy, savdo signali emas)"]
     for symbol in selected:
         try:
-            _, data = await asyncio.to_thread(analyze, symbol)
+            _, data = await asyncio.to_thread(analyze, symbol, False)
             if data is None:
                 lines.append(f"• {symbol}: ro'yxatda yo'q")
+                continue
+            if not data.get("validation", {}).get("valid"):
+                lines.append(f"• {symbol}: TAHLIL BEKOR QILINDI — 4 timeframe/manba tekshiruvi o'tmadi")
                 continue
             four_h = data["timeframes"][2]["status"]
             lines.append(f"• {symbol}: {data['consensus']} | 4h: {four_h}")
@@ -1145,9 +1172,12 @@ async def compare_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lines = ["⚖️ Ta'limiy solishtirish (savdo signali emas)"]
     for symbol in args:
         try:
-            _, data = await asyncio.to_thread(analyze, symbol)
+            _, data = await asyncio.to_thread(analyze, symbol, False)
             if data is None:
                 lines.append(f"• {symbol}: kuzatuv ro'yxatida yo'q")
+                continue
+            if not data.get("validation", {}).get("valid"):
+                lines.append(f"• {symbol}: TAHLIL BEKOR QILINDI — 4 timeframe/manba tekshiruvi o'tmadi")
                 continue
             lines.append(
                 f"• {symbol}: ${fmt(data['price'])} | {data['consensus']} | "
@@ -1329,8 +1359,11 @@ async def monitor_market(context: ContextTypes.DEFAULT_TYPE):
     old_metrics = context.application.bot_data.setdefault("last_metrics", {})
     for symbol in load_watchlist()[:10]:
         try:
-            _, data = await asyncio.to_thread(analyze, symbol)
+            _, data = await asyncio.to_thread(analyze, symbol, False)
             if data is None:
+                continue
+            if not data.get("validation", {}).get("valid"):
+                logger.warning("Monitoring scenario skipped for %s: market validation failed", symbol)
                 continue
             four_h = data["timeframes"][2]
             state = four_h["status"]
@@ -1478,7 +1511,7 @@ async def daily_report(context: ContextTypes.DEFAULT_TYPE):
         )
         for symbol in symbols[:10]:
             try:
-                report, _ = await asyncio.to_thread(analyze, symbol)
+                report, _ = await asyncio.to_thread(analyze, symbol, False)
                 await context.bot.send_message(chat_id=OWNER_CHAT_ID, text=report)
             except (requests.RequestException, ValueError, KeyError, IndexError):
                 logger.exception("Daily report failed for %s", symbol)
@@ -1540,7 +1573,7 @@ async def backtest_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"• Bullish signal, keyingi sham o'rtacha o'zgarishi: {pct(result['bull_avg_gross_pct'])} (komissiyasiz), "
         f"{pct(result['bull_avg_net_pct'])} (0.2% komissiyadan keyin)\n"
         f"• Barcha shamlar o'rtacha o'zgarishi (taqqoslash uchun): {pct(result['all_avg_pct'])}\n\n"
-        "Eslatma: bu faqat o'tmish ma'lumoti, kelajakni bashorat qilmaydi. Komissiya, slippage va risk hisobga olinmagan. Moliyaviy maslahat emas."
+        "Eslatma: bu o'tmish ma'lumoti, kelajakni bashorat qilmaydi. Bullish o'rtacha sof natijada 0.2% komissiya hisoblangan; slippage, spread, ijro va pozitsiya riski hisobga olinmagan. Moliyaviy maslahat emas."
     )
 
 
