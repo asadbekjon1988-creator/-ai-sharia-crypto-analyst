@@ -397,11 +397,11 @@ def get_binance_klines(symbol, interval, limit=120):
             # Exchange qaytargan yopilish vaqti kutilgan chegaraga mos bo'lmasa,
             # shamni qabul qilmaymiz; hali yopilmagan sham ham chiqarib tashlanadi.
             expected_close_ms = open_ms + widths[interval] - 1
-            if close_ms != expected_close_ms or close_ms >= now_ms:
-                continue
+            if close_ms != expected_close_ms or close_ms >= now_ms:                continue
             o, high, low, close, quote_volume = map(float, (row[1], row[2], row[3], row[4], row[7]))
         except (TypeError, ValueError, IndexError):
-            continue        if min(o, high, low, close) <= 0 or high < max(o, close, low) or low > min(o, close, high):
+            continue
+        if min(o, high, low, close) <= 0 or high < max(o, close, low) or low > min(o, close, high):
             continue
         candles.append([open_ms, o, high, low, close, quote_volume])
     candles.sort(key=lambda item: item[0])
@@ -797,7 +797,6 @@ def validate_market_inputs(symbol, spot, spot_age, consensus_result):
     binance_price = None
     okx_price = None
     coinbase_price = None
-
     if spot_age is None or spot_age > 15 * 60:
         issues.append("CoinGecko joriy narxi eskirgan")
     # Binance Spot is the primary candle source and a mandatory live-price cross-check.
@@ -1197,8 +1196,7 @@ async def add_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Qo'llab-quvvatlanadigan juftliklar: " + ", ".join(COIN_IDS)); return
     if symbol in get_watchlist():
         await update.message.reply_text(f"{symbol} allaqachon ro'yxatda."); return
-    add_watchlist(symbol)
-    await update.message.reply_text(f"{symbol} PostgreSQL ro'yxatiga qo'shildi.")
+    add_watchlist(symbol)    await update.message.reply_text(f"{symbol} PostgreSQL ro'yxatiga qo'shildi.")
 @owner_only
 async def remove_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
