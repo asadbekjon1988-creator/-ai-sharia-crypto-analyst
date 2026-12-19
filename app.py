@@ -660,8 +660,7 @@ def analyze_timeframe(symbol, interval, label):
         'last_close_utc': last_close_utc,
         'metrics': {
             'ema20': e20, 'ema50': e50, 'close': last,
-            'macd_hist': mh, 'macd_line': ml, 'macd_signal': ms,
-        'rsi': r, 'volume_ratio': volume_ratio,
+            'macd_hist': mh, 'rsi': r, 'volume_ratio': volume_ratio,
         },
     }
 OKX_BASE = "https://www.okx.com/api/v5"
