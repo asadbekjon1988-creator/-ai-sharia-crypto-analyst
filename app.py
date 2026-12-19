@@ -1196,7 +1196,8 @@ async def add_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Qo'llab-quvvatlanadigan juftliklar: " + ", ".join(COIN_IDS)); return
     if symbol in get_watchlist():
         await update.message.reply_text(f"{symbol} allaqachon ro'yxatda."); return
-    add_watchlist(symbol)    await update.message.reply_text(f"{symbol} PostgreSQL ro'yxatiga qo'shildi.")
+    add_watchlist(symbol)
+    await update.message.reply_text(f"{symbol} PostgreSQL ro'yxatiga qo'shildi.")
 @owner_only
 async def remove_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
