@@ -4,7 +4,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 from time import monotonic, sleep
 import asyncio
-import json, logging, os, re, threading
+import json, logging, math, os, re, threading
 import requests
 import psycopg
 from telegram import Update, ReplyKeyboardMarkup
@@ -407,7 +407,7 @@ def get_binance_klines(symbol, interval, limit=120):
         raise ValueError(f"{interval} uchun Binance yopilgan shamlar yetarli emas: {len(candles)} ta")
     candle_close_ms = candles[-1][0] + widths[interval]
     age_ms = now_ms - candle_close_ms
-    max_age_ms = widths[interval] * 2 + 5 * 60 * 1000
+    max_age_ms = widths[interval] + 5 * 60 * 1000
     if age_ms < 0 or age_ms > max_age_ms:
         raise ValueError(f"{interval} Binance sham ma'lumoti eskirgan yoki hali yopilmagan")
     logger.info("Binance Spot klines %s %s: candles=%s close_age_seconds=%s",
@@ -433,8 +433,21 @@ def calculate_timeframe_score(tf_data):
     """Bitta timeframe uchun -5..+5 ball; yetishmagan qiymat xato qaytaradi."""
     required = ("ema20", "ema50", "close", "macd_hist", "rsi")
     for key in required:
-        if tf_data.get(key) is None:
+        value = tf_data.get(key)
+        if value is None:
             return None, f"'{key}' yetishmaydi"
+        if not isinstance(value, (int, float)) or not math.isfinite(value):
+            return None, f"'{key}' sonli yoki chekli qiymat emas"
+    if min(tf_data["ema20"], tf_data["ema50"], tf_data["close"]) <= 0:
+        return None, "EMA yoki yopilish narxi musbat emas"
+    if not 0 <= tf_data["rsi"] <= 100:
+        return None, "RSI 0..100 oralig'ida emas"
+    volume_ratio = tf_data.get("volume_ratio")
+    if volume_ratio is not None and (
+        not isinstance(volume_ratio, (int, float))
+        or not math.isfinite(volume_ratio) or volume_ratio < 0
+    ):
+        return None, "hajm nisbati noto'g'ri"
 
     score = 0
     score += 1 if tf_data["ema20"] > tf_data["ema50"] else -1
@@ -443,7 +456,6 @@ def calculate_timeframe_score(tf_data):
     score += 1 if tf_data["rsi"] > 50 else -1
 
     # Hajm nisbati bo'lmasa, uni salbiy signal deb hisoblamaymiz.
-    volume_ratio = tf_data.get("volume_ratio")
     if volume_ratio is not None:
         if volume_ratio >= 1.2:
             score += 1
@@ -552,17 +564,55 @@ def format_consensus_report(symbol, result, market_type="spot"):
     return "\n".join(lines)
 
 
+def validate_candle_series(rows, interval):
+    """Oxirgi 55 shamning vaqt ketma-ketligi va OHLCV qiymatlarini tekshiradi."""
+    widths = {"15m": 900000, "1h": 3600000, "4h": 14400000, "1d": 86400000}
+    width = widths.get(interval)
+    if width is None or len(rows) < 55:
+        raise ValueError(f"{interval}: shamlar soni yoki timeframe noto'g'ri")
+    recent = rows[-55:]
+    previous_ts = None
+    for index, row in enumerate(recent):
+        if not isinstance(row, (list, tuple)) or len(row) < 6:
+            raise ValueError(f"{interval}: {index + 1}-sham formati noto'g'ri")
+        ts, o, high, low, close, volume = row[:6]
+        values = (o, high, low, close, volume)
+        if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in values):
+            raise ValueError(f"{interval}: shamda sonli bo'lmagan yoki cheksiz qiymat bor")
+        if min(o, high, low, close) <= 0 or volume < 0:
+            raise ValueError(f"{interval}: OHLC yoki hajm qiymati chegaradan tashqarida")
+        if high < max(o, close, low) or low > min(o, close, high):
+            raise ValueError(f"{interval}: High/Low mantiqiy tekshiruvdan o'tmadi")
+        if not isinstance(ts, int) or ts % width != 0:
+            raise ValueError(f"{interval}: sham ochilish vaqti timeframe chegarasiga mos emas")
+        if previous_ts is not None and ts - previous_ts != width:
+            raise ValueError(f"{interval}: oxirgi 55 sham orasida vaqt uzilishi yoki takror bor")
+        previous_ts = ts
+    return True
+
+
 def analyze_timeframe(symbol, interval, label):
     rows = get_binance_klines(symbol, interval)
+    validate_candle_series(rows, interval)
     closes = [float(row[4]) for row in rows]
     highs, lows = [float(row[2]) for row in rows], [float(row[3]) for row in rows]
     volumes = [float(row[5]) for row in rows]
     last = closes[-1]
     e20, e50, r = ema(closes, 20), ema(closes, 50), rsi(closes)
     ml, ms, mh = macd(closes)
+    indicator_values = (e20, e50, r, ml, ms, mh)
+    if any(v is None or not isinstance(v, (int, float)) or not math.isfinite(v)
+           for v in indicator_values):
+        raise ValueError(f"{interval}: EMA/RSI/MACD qiymatlari to'liq yoki chekli emas")
+    if e20 <= 0 or e50 <= 0 or not 0 <= r <= 100:
+        raise ValueError(f"{interval}: EMA yoki RSI qiymati mantiqiy chegaradan tashqarida")
+    if not math.isclose(mh, ml - ms, rel_tol=1e-8, abs_tol=1e-10):
+        raise ValueError(f"{interval}: MACD histogram = MACD - Signal tekshiruvi bajarilmadi")
     recent_low, recent_high = min(lows[-20:]), max(highs[-20:])
     avg_volume = sum(volumes[-21:-1]) / 20
     volume_ratio = volumes[-1] / avg_volume if avg_volume > 0 else None
+    if volume_ratio is not None and (not math.isfinite(volume_ratio) or volume_ratio < 0):
+        raise ValueError(f"{interval}: hajm nisbati noto'g'ri")
     if e20 is not None and e50 is not None and last > e20 > e50: trend = 'Ko‘tarilish yo‘nalishi'
     elif e20 is not None and e50 is not None and last < e20 < e50: trend = 'Pasayish yo‘nalishi'
     else: trend = 'Aralash / yonlama'
@@ -610,7 +660,8 @@ def analyze_timeframe(symbol, interval, label):
         'last_close_utc': last_close_utc,
         'metrics': {
             'ema20': e20, 'ema50': e50, 'close': last,
-            'macd_hist': mh, 'rsi': r, 'volume_ratio': volume_ratio,
+            'macd_hist': mh, 'macd_line': ml, 'macd_signal': ms,
+        'rsi': r, 'volume_ratio': volume_ratio,
         },
     }
 OKX_BASE = "https://www.okx.com/api/v5"
