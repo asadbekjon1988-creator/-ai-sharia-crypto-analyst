@@ -1525,8 +1525,21 @@ async def monitor_market(context: ContextTypes.DEFAULT_TYPE):
             _, data = await asyncio.to_thread(analyze, symbol, False)
             if data is None:
                 continue
-            if not data.get("validation", {}).get("valid"):
-                logger.warning("Monitoring scenario skipped for %s: market validation failed", symbol)
+            validation = data.get("validation") or {}
+            if not validation.get("valid"):
+                timeframe_details = {
+                    item.get("interval", "unknown"): item.get("details", item.get("status", "unknown"))
+                    for item in (data.get("timeframes") or [])
+                }
+                logger.warning(
+                    "Monitoring scenario skipped for %s: market validation failed; "
+                    "issues=%s; alignment=%s; valid_count=%s; timeframe_details=%s",
+                    symbol,
+                    validation.get("issues") or ["validation returned invalid without issue details"],
+                    validation.get("alignment", "unknown"),
+                    data.get("valid_count", "unknown"),
+                    timeframe_details,
+                )
                 continue
             four_h = data["timeframes"][2]
             state = four_h["status"]
