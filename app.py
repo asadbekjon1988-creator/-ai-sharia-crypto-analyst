@@ -492,7 +492,8 @@ def calculate_consensus(timeframes_data):
     valid_weight_sum = 0
     valid_count = 0
 
-    for tf, weight in CONSENSUS_WEIGHTS.items():        entry = timeframes_data.get(tf)
+    for tf, weight in CONSENSUS_WEIGHTS.items():
+        entry = timeframes_data.get(tf)
         if entry is None:
             details[tf] = {"state": "⚠️ Ma'lumot yo'q", "score": None}
             continue
@@ -909,7 +910,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/learn — indikatorlar haqida qisqa qo'llanma\n"
         "📌 Tavsiya — tugma: kuzatuv ro'yxati uchun ta'limiy virtual ssenariy (trend, support/resistance; real savdo tavsiyasi emas)\n"
         "📊 Tahlil — tugma: batafsil tahlilni boshlash\n"
-        "📋 Ro'yxat — tugma: kuzatuv ro'yxatini ko'rsatish\n"        "/help — yordam"
+        "📋 Ro'yxat — tugma: kuzatuv ro'yxatini ko'rsatish\n"
+        "/help — yordam"
     )
 
 def calculate_virtual_outcomes(entry, stop, tp1, tp2, trend, capital=100.0):
@@ -1308,7 +1310,8 @@ async def whitelist_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         data = json.loads(WHITELIST_FILE.read_text(encoding="utf-8"))
         assets = data.get("assets", []) if isinstance(data, dict) else []
     except (OSError, json.JSONDecodeError):
-        await update.message.reply_text("Sharia ro'yxat fayli o'qilmadi."); return    reviewed = [a for a in assets if isinstance(a, dict) and a.get("reviewed") is True] if isinstance(assets, list) else []
+        await update.message.reply_text("Sharia ro'yxat fayli o'qilmadi."); return
+    reviewed = [a for a in assets if isinstance(a, dict) and a.get("reviewed") is True] if isinstance(assets, list) else []
     if not reviewed:
         await update.message.reply_text(
             "Tasdiqlangan Sharia ro'yxati hozir bo'sh.\n"
