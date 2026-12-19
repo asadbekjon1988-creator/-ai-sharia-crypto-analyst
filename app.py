@@ -321,6 +321,101 @@ def get_okx_klines(symbol, interval, limit=100):
     return candles[-limit:]
 
 
+
+# Binance public Spot market data (API key is not required).
+BINANCE_BASE = "https://data-api.binance.vision"
+_BINANCE_REQUEST_INTERVAL = 0.12
+_binance_request_lock = threading.Lock()
+_binance_last_request_at = [0.0]
+
+def _binance_get(path, params):
+    """Binance public market-data request with global pacing and 429/418 backoff."""
+    with _binance_request_lock:
+        for attempt in range(4):
+            wait_for_slot = _BINANCE_REQUEST_INTERVAL - (monotonic() - _binance_last_request_at[0])
+            if wait_for_slot > 0:
+                sleep(wait_for_slot)
+            response = requests.get(BINANCE_BASE + path, params=params, timeout=15)
+            _binance_last_request_at[0] = monotonic()
+            if response.status_code in (418, 429) and attempt < 3:
+                retry_after = response.headers.get("Retry-After")
+                try:
+                    delay = float(retry_after) if retry_after else 2 ** (attempt + 1)
+                except (TypeError, ValueError):
+                    delay = 2 ** (attempt + 1)
+                delay = min(max(delay, 1.0), 15.0)
+                logger.warning("Binance rate limit (%s); retry %s/3 in %.1fs: %s",
+                               response.status_code, attempt + 1, delay, path)
+                sleep(delay)
+                continue
+            response.raise_for_status()
+            return response.json()
+    raise RuntimeError("Binance so'rovining qayta urinishlari tugadi")
+
+
+def get_binance_spot_price(symbol):
+    """Binance 24h ticker last price and last-trade timestamp."""
+    symbol = symbol.upper()
+    if symbol not in COIN_IDS:
+        raise ValueError("Binance kuzatuv ro'yxatida juftlik topilmadi")
+    def fetch():
+        body = _binance_get("/api/v3/ticker/24hr", {"symbol": symbol})
+        price = float(body.get("lastPrice") or 0)
+        close_time = int(body.get("closeTime") or 0)
+        if price <= 0 or close_time <= 0:
+            raise ValueError("Binance ticker narxi yoki vaqti noto'g'ri")
+        return price, close_time
+    price, updated_ms = cached_get(("binance_spot", symbol), 30, fetch)
+    age = max(0, int(datetime.now(timezone.utc).timestamp() * 1000) - updated_ms) // 1000
+    return price, age
+
+
+def get_binance_klines(symbol, interval, limit=120):
+    """Return only fully closed Binance Spot candles in [ts, O, H, L, C, quote volume] form."""
+    symbol = symbol.upper()
+    if symbol not in COIN_IDS:
+        raise ValueError("Binance kuzatuv ro'yxatida juftlik topilmadi")
+    widths = {"15m": 900000, "1h": 3600000, "4h": 14400000, "1d": 86400000}
+    if interval not in widths:
+        raise ValueError("Binance interval noto'g'ri")
+    raw = cached_get(
+        ("binance_klines", symbol, interval, limit), 60,
+        lambda: _binance_get("/api/v3/klines", {
+            "symbol": symbol, "interval": interval, "limit": str(min(max(limit, 55), 1000))
+        })
+    )
+    if not isinstance(raw, list):
+        raise ValueError("Binance Kline javobi noto'g'ri formatda")
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    candles = []
+    for row in raw:
+        if not isinstance(row, list) or len(row) < 8:
+            continue
+        try:
+            open_ms, close_ms = int(row[0]), int(row[6])
+            if close_ms >= now_ms:
+                continue
+            o, high, low, close, quote_volume = map(float, (row[1], row[2], row[3], row[4], row[7]))
+        except (TypeError, ValueError, IndexError):
+            continue
+        if min(o, high, low, close) <= 0 or high < max(o, close, low) or low > min(o, close, high):
+            continue
+        candles.append([open_ms, o, high, low, close, quote_volume])
+    candles.sort(key=lambda item: item[0])
+    candles = candles[-limit:]
+    if len(candles) < 55:
+        raise ValueError(f"{interval} uchun Binance yopilgan shamlar yetarli emas: {len(candles)} ta")
+    candle_close_ms = candles[-1][0] + widths[interval]
+    age_ms = now_ms - candle_close_ms
+    max_age_ms = widths[interval] * 2 + 5 * 60 * 1000
+    if age_ms < 0 or age_ms > max_age_ms:
+        raise ValueError(f"{interval} Binance sham ma'lumoti eskirgan yoki hali yopilmagan")
+    logger.info("Binance Spot klines %s %s: candles=%s close_age_seconds=%s",
+                symbol, interval, len(candles), age_ms // 1000)
+    return candles
+
+
+
 # ============================================================
 # MULTI-TIMEFRAME CONSENSUS — ta'limiy yo'nalish kelishuvi
 # ============================================================
@@ -458,7 +553,7 @@ def format_consensus_report(symbol, result, market_type="spot"):
 
 
 def analyze_timeframe(symbol, interval, label):
-    rows = get_okx_klines(symbol, interval)
+    rows = get_binance_klines(symbol, interval)
     closes = [float(row[4]) for row in rows]
     highs, lows = [float(row[2]) for row in rows], [float(row[3]) for row in rows]
     volumes = [float(row[5]) for row in rows]
@@ -497,7 +592,7 @@ def analyze_timeframe(symbol, interval, label):
     support_text = (f'${nearest_support[0]:,.6g} ({(last-nearest_support[0])/last:.2%} pastda; {nearest_support[1]} teginish)' if nearest_support else 'topilmadi')
     resistance_text = (f'${nearest_resistance[0]:,.6g} ({(nearest_resistance[0]-last)/last:.2%} yuqorida; {nearest_resistance[1]} teginish)' if nearest_resistance else 'topilmadi')
     details = (
-        f'{label} ({interval}, OKX):\n'
+        f'{label} ({interval}, Binance Spot):\n'
         f'• Oxirgi yopilgan sham vaqti (Toshkent): {candle_start.strftime("%Y-%m-%d %H:%M")} – {candle_close.strftime("%Y-%m-%d %H:%M")}\n'
         f'• Sham yopilish narxi (USD): {fmt(last)}\n'
         f'• Trend: {trend} | EMA20: {fmt(e20)} | EMA50: {fmt(e50)}\n'
@@ -642,15 +737,29 @@ def get_coinbase_spot_price(symbol):
 
 
 def validate_market_inputs(symbol, spot, spot_age, consensus_result):
-    """CoinGecko, OKX va Binance spot narxlarini hamda timeframe sifatini tekshiradi."""
+    """CoinGecko va Binance narxlarini solishtiradi; OKX/Coinbase qo'shimcha tekshiruv."""
     issues = []
     warnings = []
+    discrepancies = {}
+    binance_price = None
+    okx_price = None
+    coinbase_price = None
+
     if spot_age is None or spot_age > 15 * 60:
         issues.append("CoinGecko joriy narxi eskirgan")
 
-    okx_price = None
-    discrepancies = {}
-    # OKX ticker
+    # Binance Spot is the primary candle source and a mandatory live-price cross-check.
+    try:
+        binance_price, binance_age = get_binance_spot_price(symbol)
+        if binance_age > 120:
+            issues.append(f"Binance ticker eskirgan ({binance_age} soniya)")
+        discrepancies["CoinGecko/Binance"] = abs(spot - binance_price) / ((spot + binance_price) / 2) * 100
+        if discrepancies["CoinGecko/Binance"] > 1.0:
+            issues.append(f"CoinGecko/Binance narx farqi {discrepancies['CoinGecko/Binance']:.2f}% (chegara 1.00%)")
+    except Exception as exc:
+        issues.append(f"Binance Spot narxini tasdiqlab bo'lmadi: {exc}")
+
+    # OKX remains an independent optional comparison; its rate limit must not block Binance analysis.
     try:
         ticker = cached_get(("okx_ticker", symbol), 30,
                            lambda: _okx_get("/market/ticker", {"instId": okx_symbol(symbol)}))
@@ -662,24 +771,25 @@ def validate_market_inputs(symbol, spot, spot_age, consensus_result):
         if okx_price <= 0 or okx_ts <= 0:
             raise ValueError("OKX ticker narxi yoki vaqti noto'g'ri")
         if ticker_age > 120_000:
-            issues.append(f"OKX ticker eskirgan ({ticker_age // 1000} soniya)")
-        discrepancies["CoinGecko/OKX"] = abs(spot - okx_price) / ((spot + okx_price) / 2) * 100
-        if discrepancies["CoinGecko/OKX"] > 1.0:
-            issues.append(f"CoinGecko/OKX narx farqi {discrepancies['CoinGecko/OKX']:.2f}% (chegara 1.00%)")
+            warnings.append(f"OKX ticker eskirgan ({ticker_age // 1000} soniya)")
+        if binance_price is not None:
+            discrepancies["Binance/OKX"] = abs(binance_price - okx_price) / ((binance_price + okx_price) / 2) * 100
+            if discrepancies["Binance/OKX"] > 1.0:
+                issues.append(f"Binance/OKX narx farqi {discrepancies['Binance/OKX']:.2f}% (chegara 1.00%)")
     except Exception as exc:
-        issues.append(f"OKX joriy narxini tasdiqlab bo'lmadi: {exc}")
+        warnings.append(f"OKX qo'shimcha narx tekshiruvi bajarilmadi: {exc}")
 
-    # Coinbase public ticker (AQSh; xato bo'lsa faqat ogohlantirish)
-    coinbase_price = None
+    # Coinbase remains optional; compare only when it returns a fresh valid ticker.
     try:
         coinbase_price, coinbase_age = get_coinbase_spot_price(symbol)
         if coinbase_age > 120:
-            issues.append(f"Coinbase ticker cache eskirgan ({coinbase_age} soniya)")
-        discrepancies["CoinGecko/Coinbase"] = abs(spot - coinbase_price) / ((spot + coinbase_price) / 2) * 100
-        if discrepancies["CoinGecko/Coinbase"] > 1.0:
-            issues.append(f"CoinGecko/Coinbase narx farqi {discrepancies['CoinGecko/Coinbase']:.2f}% (chegara 1.00%)")
+            warnings.append(f"Coinbase ticker cache eskirgan ({coinbase_age} soniya)")
+        if binance_price is not None:
+            discrepancies["Binance/Coinbase"] = abs(binance_price - coinbase_price) / ((binance_price + coinbase_price) / 2) * 100
+            if discrepancies["Binance/Coinbase"] > 1.0:
+                warnings.append(f"Binance/Coinbase narx farqi {discrepancies['Binance/Coinbase']:.2f}%")
     except Exception as exc:
-        warnings.append(f"Coinbase joriy narxini tasdiqlab bo'lmadi: {exc}")
+        warnings.append(f"Coinbase qo'shimcha narx tekshiruvi bajarilmadi: {exc}")
 
     details = consensus_result.get("details", {})
     valid = [details.get(tf, {}).get("score") for tf in ("15m", "1h", "4h", "1d")]
@@ -701,6 +811,7 @@ def validate_market_inputs(symbol, spot, spot_age, consensus_result):
         "valid": not issues,
         "issues": issues,
         "alignment": alignment,
+        "binance_price": binance_price,
         "okx_price": okx_price,
         "discrepancies": discrepancies,
         "coinbase_price": coinbase_price,
@@ -736,7 +847,7 @@ def analyze(symbol, include_extra=True):
             logger.warning("Timeframe analysis failed for %s %s: %s", symbol, interval, exc)
             timeframes.append({
                 'status': "Ma'lumot yo'q",
-                'details': f"{label} ({interval}, OKX):\n• ⚠️ Ma'lumot olinmadi: {exc}",
+                'details': f"{label} ({interval}, Binance Spot):\n• ⚠️ Ma'lumot olinmadi: {exc}",
                 'interval': interval,
                 'label': label,
             })
@@ -750,6 +861,8 @@ def analyze(symbol, include_extra=True):
         + ("\n• Tekshiruv izohi: " + "; ".join(i for i in validation["issues"] if i != validation["alignment"]) if any(i != validation["alignment"] for i in validation["issues"]) else "")
         + ("\n• Ogohlantirish: " + "; ".join(validation.get("warnings", [])) if validation.get("warnings") else "")
     )
+    binance_p = validation.get("binance_price")
+    binance_text = "$" + fmt(binance_p) if binance_p is not None else "aniqlanmadi"
     okx_p = validation.get("okx_price")
     okx_text = "$" + fmt(okx_p) if okx_p is not None else "aniqlanmadi"
     cb_p = validation.get("coinbase_price")
@@ -759,7 +872,7 @@ def analyze(symbol, include_extra=True):
     report = (
         f'📊 {symbol} — spot bozorining ta’limiy kuzatuvi\n\n'
         f'💵 CoinGecko joriy narxi: ${fmt(spot)}\n'
-        f'💵 OKX spot narxi: {okx_text} | Coinbase spot narxi: {cb_text}\n'
+        f'💵 Binance spot narxi: {binance_text} | OKX spot narxi: {okx_text} | Coinbase spot narxi: {cb_text}\n'
         + (f'📏 Narx farqlari: {disc_text}\n' if disc else '')
         + f'🕒 Manba yangilangan vaqt (Toshkent): {updated_text}\n'
         f'⌛ Ma’lumot yoshi: {age_text}\n\n'
