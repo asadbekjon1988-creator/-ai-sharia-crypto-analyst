@@ -7,6 +7,7 @@ import asyncio
 import json, logging, math, os, re, threading
 import requests
 import market_scanner
+import fundamental_scanner
 import psycopg
 from telegram import Update, ReplyKeyboardMarkup
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
@@ -1465,6 +1466,10 @@ async def market_scan(context: ContextTypes.DEFAULT_TYPE):
             state[key] = item.get("candle_15m")
             fresh_early.append(item)
 
+    # Fundamental snapshot faqat yangi signal chiqqan coinlar uchun olinadi.
+    fundamental_symbols = [item["symbol"] for item in (fresh_confirmed + fresh_early)]
+    fundamentals = await asyncio.to_thread(fundamental_scanner.analyze_symbols, fundamental_symbols) if fundamental_symbols else {}
+
     if not fresh_early and not fresh_confirmed:
         logger.info(
             "Binance full-market scan complete: eligible=%s scanned=%s failed=%s early=%s confirmed=%s; no new alerts",
@@ -1501,6 +1506,21 @@ async def market_scan(context: ContextTypes.DEFAULT_TYPE):
         if len(fresh_early) > 12:
             lines.append(f"• Yana {len(fresh_early) - 12} ta erta signal topildi.")
         lines.append("")
+    fundamental_items = []
+    seen_fundamental = set()
+    for item in fresh_confirmed + fresh_early:
+        symbol = item["symbol"].removesuffix("USDT")
+        if symbol not in seen_fundamental:
+            seen_fundamental.add(symbol)
+            fundamental_items.append((item["symbol"], fundamentals.get(symbol, {})))
+    if fundamental_items:
+        lines.append("📚 FUNDAMENTAL TEKSHIRUV (CoinGecko)")
+        for symbol, snapshot in fundamental_items[:8]:
+            lines.append(fundamental_scanner.format_snapshot(symbol, snapshot))
+        if len(fundamental_items) > 8:
+            lines.append(f"• Yana {len(fundamental_items) - 8} ta coin bo'yicha fundamental ma'lumot ichki tekshirildi.")
+        lines.append("Fundamental ma'lumot — bozor statistikasi; loyiha sifati yoki shariat hukmi bo'yicha yakuniy xulosa emas.")
+
     lines.extend([
         "Filtr: faol Binance USDT Spot juftliklari; stablecoin va leverage tokenlar chiqarilgan.",
         "Erta signal 15m/1h momentumini, tasdiqlangan signal esa 4 timeframe kelishuvini bildiradi.",
