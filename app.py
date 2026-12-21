@@ -6,6 +6,7 @@ from time import monotonic, sleep
 import asyncio
 import json, logging, math, os, re, threading
 import requests
+import market_scanner
 import psycopg
 from telegram import Update, ReplyKeyboardMarkup
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
@@ -952,6 +953,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/compare BTCUSDT ETHUSDT — ikki juftlikni solishtirish\n"
         "/whitelist — tasdiqlangan Sharia ro'yxati\n"
         "/scan — ro'yxatdagi barcha juftliklar\n"
+        "/marketscan — Binance Spot bozorini to'liq skanerlash\n"
         "/alert BTCUSDT 60000 [above|below] — narx ogohlantirishi\n"
         "/alerts — faol ogohlantirishlar\n"
         "/cancel 2 — ogohlantirishni bekor qilish\n"
@@ -1441,81 +1443,88 @@ async def journal_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"Saqlandi (#{entry_id}). Jurnalni ko'rish: /journal")
 
 
-MARKET_TOP_N = 50
-MARKET_EXCLUDE_BASES = {"USDC", "FDUSD", "TUSD", "DAI", "USDE", "PYUSD", "USD1", "EUR", "EURT"}
-MARKET_LIMITS_PCT = {"15m": -3.0, "1H": -5.0, "4H": -8.0, "1D": -10.0}
-MARKET_TF_LABEL = {"15m": "15 daqiqalik", "1H": "1 soatlik", "4H": "4 soatlik", "1D": "kunlik"}
-
-def okx_top_usdt_spot(n=MARKET_TOP_N):
-    """24 soatlik USDT hajmi bo'yicha eng yirik spot juftliklar (stablecoinlarsiz)."""
-    def fetch():
-        tickers = _okx_get("/market/tickers", {"instType": "SPOT"})
-        usdt = [t for t in tickers if isinstance(t, dict) and str(t.get("instId", "")).endswith("-USDT")]
-        usdt = [t for t in usdt if t["instId"].split("-")[0] not in MARKET_EXCLUDE_BASES]
-        usdt.sort(key=lambda t: float(t.get("volCcy24h") or 0), reverse=True)
-        return [t["instId"] for t in usdt[:n]]
-    return cached_get(("okx_top_usdt", n), 3600, fetch)
-
-def okx_last_closed_change(inst, bar):
-    """Oxirgi yopilgan sham: (sham ochilish vaqti, ochilishdan yopilishgacha % o'zgarish)."""
-    rows = _okx_get("/market/candles", {"instId": inst, "bar": bar, "limit": "3"})
-    confirmed = [r for r in rows if isinstance(r, list) and len(r) > 8 and r[8] == "1"]
-    if not confirmed:
-        return None
-    row = max(confirmed, key=lambda r: int(r[0]))
-    o, c = float(row[1]), float(row[4])
-    if o <= 0:
-        return None
-    return int(row[0]), (c / o - 1) * 100
-
-def market_scan_sync(due_tfs):
-    results = {tf: [] for tf in due_tfs}
-    for inst in okx_top_usdt_spot():
-        for tf in due_tfs:
-            try:
-                out = okx_last_closed_change(inst, tf)
-            except (requests.RequestException, ValueError, KeyError, IndexError, TypeError):
-                continue
-            if out:
-                results[tf].append((inst, out[0], out[1]))
-    return results
-
 async def market_scan(context: ContextTypes.DEFAULT_TYPE):
-    now = datetime.now(timezone.utc)
-    due = ["15m"]
-    if now.minute < 15:
-        due.append("1H")
-        if now.hour % 4 == 0:
-            due.append("4H")
-        if now.hour == 0:
-            due.append("1D")
+    """Binance Spot bozorini keng skanerlaydi; erta va tasdiqlangan signallarni ajratadi."""
     try:
-        results = await asyncio.to_thread(market_scan_sync, due)
-    except (requests.RequestException, ValueError, KeyError, IndexError, TypeError):
-        logger.exception("Market scan failed")
+        result = await asyncio.to_thread(market_scanner.scan_market)
+    except Exception:
+        logger.exception("Binance full-market scan failed")
         return
-    alerted = context.application.bot_data.setdefault("market_alerted", {})
-    sections = []
-    for tf in due:
-        candles = results.get(tf, [])
-        if not candles:
-            continue
-        newest = max(r[1] for r in candles)
-        if alerted.get(tf) == newest:
-            continue
-        alerted[tf] = newest
-        losers = sorted([r for r in candles if r[2] <= MARKET_LIMITS_PCT[tf]], key=lambda r: r[2])[:3]
-        if losers:
-            sections.append(
-                f"🔻 {MARKET_TF_LABEL[tf]} eng katta pasayish (OKX, hajm bo'yicha top {MARKET_TOP_N}):\n"
-                + "\n".join(f"• {inst}: {ch:+.2f}%" for inst, _, ch in losers)
+
+    state = context.application.bot_data.setdefault("market_signal_state", {})
+    fresh_early = []
+    fresh_confirmed = []
+    for item in result.get("confirmed", []):
+        key = "confirmed:" + item["symbol"]
+        if state.get(key) != item.get("candle_4h"):
+            state[key] = item.get("candle_4h")
+            fresh_confirmed.append(item)
+    for item in result.get("early", []):
+        key = "early:" + item["symbol"]
+        if state.get(key) != item.get("candle_15m"):
+            state[key] = item.get("candle_15m")
+            fresh_early.append(item)
+
+    if not fresh_early and not fresh_confirmed:
+        logger.info(
+            "Binance full-market scan complete: eligible=%s scanned=%s failed=%s early=%s confirmed=%s; no new alerts",
+            result.get("eligible"), result.get("scanned"), result.get("failed"),
+            len(result.get("early", [])), len(result.get("confirmed", []))
+        )
+        return
+
+    lines = [
+        "🔎 BINANCE SPOT — KENG BOZOR SKANERI",
+        f"Tekshirilgan juftliklar: {result.get('scanned', 0)}/{result.get('eligible', 0)}",
+        f"Ma'lumot olinmagan juftliklar: {result.get('failed', 0)}",
+        f"24 soatlik minimal quote hajm: {result.get('minimum_volume', 0):,.0f} USD",
+        "",
+    ]
+    if fresh_confirmed:
+        lines.append("✅ TASDIQLANGAN TEXNIK SIGNAL")
+        for item in fresh_confirmed[:12]:
+            lines.append(
+                f"• {item['symbol']} | {item['price']:,.8g} USD | "
+                f"15m/1h/4h/1d: {item['score_15m']:+d}/{item['score_1h']:+d}/"
+                f"{item['score_4h']:+d}/{item['score_1d']:+d} | kelishuv: {item['consensus']:+d}"
             )
-    if sections:
-        text = "\n\n".join(sections) + "\n\nBu savdo signali emas va shariat tekshiruvi emas. Batafsil: /check SYMBOL"
-        try:
-            await context.bot.send_message(chat_id=OWNER_CHAT_ID, text=text)
-        except Exception:
-            logger.exception("Market scan message delivery failed")
+        if len(fresh_confirmed) > 12:
+            lines.append(f"• Yana {len(fresh_confirmed) - 12} ta tasdiqlangan juftlik topildi.")
+        lines.append("")
+    if fresh_early:
+        lines.append("🟡 ERTA SIGNAL — hali yuqori timeframe tasdig'i yo'q")
+        for item in fresh_early[:12]:
+            lines.append(
+                f"• {item['symbol']} | {item['price']:,.8g} USD | "
+                f"15m: {item['score_15m']:+d} | 1h: {item['score_1h']:+d}"
+            )
+        if len(fresh_early) > 12:
+            lines.append(f"• Yana {len(fresh_early) - 12} ta erta signal topildi.")
+        lines.append("")
+    lines.extend([
+        "Filtr: faol Binance USDT Spot juftliklari; stablecoin va leverage tokenlar chiqarilgan.",
+        "Erta signal 15m/1h momentumini, tasdiqlangan signal esa 4 timeframe kelishuvini bildiradi.",
+        "Bu avtomatik savdo emas, order/entry/stop ko'rsatmasi emas va foyda kafolati bermaydi.",
+        "Shariatga muvofiqlik mustaqil tekshiriladi."
+    ])
+    message = "\n".join(lines)
+    try:
+        await context.bot.send_message(chat_id=OWNER_CHAT_ID, text=message)
+    except Exception:
+        logger.exception("Full-market scanner notification failed")
+
+
+@owner_only
+async def market_scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "⏳ Binance Spot bozorining barcha mos USDT juftliklari skanerlanmoqda. "
+        "Hajm filtri va sham ma'lumotlari tekshiriladi; biroz vaqt olishi mumkin."
+    )
+    await market_scan(context)
+    await update.message.reply_text(
+        "✅ Skaner bajarildi. Yangi erta yoki tasdiqlangan signal bo'lsa, alohida xabar yuborildi. "
+        "Oldin yuborilgan ayni sham signali takrorlanmaydi."
+    )
 
 async def monitor_market(context: ContextTypes.DEFAULT_TYPE):
     old_states = context.application.bot_data.setdefault("last_status", {})
@@ -1772,7 +1781,7 @@ def main():
     app.add_error_handler(error_handler)
     for command, handler in [
         ("start", start), ("help", help_command), ("list", list_command), ("check", check_command),
-        ("scan", scan_command), ("learn", learn_command),
+        ("scan", scan_command), ("marketscan", market_scan_command), ("learn", learn_command),
         ("add", add_command), ("remove", remove_command), ("alert", alert_command),
         ("alerts", alerts_command), ("cancel", cancel_command), ("time", time_command),
         ("data", data_command), ("journal", journal_command), ("backtest", backtest_command), ("compare", compare_command), ("whitelist", whitelist_command),
