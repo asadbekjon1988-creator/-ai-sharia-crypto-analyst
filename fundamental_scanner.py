@@ -4,7 +4,7 @@ Uses CoinGecko public coin metadata and market statistics only. It does not
 produce buy/sell recommendations or claim Sharia compliance.
 """
 from collections import defaultdict
-from time import monotonic
+from time import monotonic, sleep
 import logging
 import threading
 
@@ -12,8 +12,13 @@ import requests
 
 BASE = "https://api.coingecko.com/api/v3"
 TIMEOUT = 20
+MARKETS_TTL = 3600          # 1 soat: bozor ma'lumoti shu vaqt ichida qayta so'ralmaydi
+BATCH_SIZE = 25             # bir so'rovda ko'pi bilan 25 ta coin
+PAUSE_BETWEEN_BATCHES = 3   # bo'laklar orasida kutish (sekund)
+MAX_RETRY_WAIT = 60         # 429 da kutish chegarasi (sekund)
 _lock = threading.Lock()
 _cache = {}
+_market_cache = {}          # coin_id -> (monotonic time, row)
 
 
 def _cached(key, ttl, fetch):
@@ -29,12 +34,21 @@ def _cached(key, ttl, fetch):
 
 
 def _get(path, params=None):
-    response = requests.get(BASE + path, params=params or {}, timeout=TIMEOUT)
-    response.raise_for_status()
-    data = response.json()
-    if data is None:
-        raise ValueError("CoinGecko returned empty data")
-    return data
+    for attempt in range(2):
+        response = requests.get(BASE + path, params=params or {}, timeout=TIMEOUT)
+        if response.status_code == 429 and attempt == 0:
+            try:
+                wait = int(response.headers.get("Retry-After", "30"))
+            except ValueError:
+                wait = 30
+            sleep(min(max(wait, 1), MAX_RETRY_WAIT))
+            continue
+        response.raise_for_status()
+        data = response.json()
+        if data is None:
+            raise ValueError("CoinGecko returned empty data")
+        return data
+    raise requests.RequestException("CoinGecko rate limit: retry failed")
 
 
 def _coin_index():
@@ -54,11 +68,63 @@ def _coin_index():
     return _cached("coin_index", 24 * 3600, fetch)
 
 
+def _market_rows(ids):
+    """Return (rows_by_id, stale_ids, failed_ids).
+
+    Fresh cache is used first. Only missing coins are requested, in small
+    batches. If a batch fails, the last known row is used and marked stale.
+    """
+    now = monotonic()
+    rows, stale, failed = {}, set(), set()
+    missing = []
+    with _lock:
+        for cid in ids:
+            item = _market_cache.get(cid)
+            if item and now - item[0] < MARKETS_TTL:
+                rows[cid] = item[1]
+            else:
+                missing.append(cid)
+
+    batches = [missing[i:i + BATCH_SIZE] for i in range(0, len(missing), BATCH_SIZE)]
+    for n, batch in enumerate(batches):
+        try:
+            data = _get("/coins/markets", {
+                "vs_currency": "usd",
+                "ids": ",".join(batch),
+                "order": "market_cap_desc",
+                "per_page": BATCH_SIZE,
+                "page": 1,
+                "sparkline": "false",
+                "price_change_percentage": "24h",
+            })
+            if not isinstance(data, list):
+                raise ValueError("CoinGecko markets format is invalid")
+            with _lock:
+                for row in data:
+                    if isinstance(row, dict) and row.get("id"):
+                        cid = str(row["id"])
+                        _market_cache[cid] = (monotonic(), row)
+                        rows[cid] = row
+        except (requests.RequestException, ValueError, TypeError):
+            logging.getLogger(__name__).warning("CoinGecko batch %d failed", n + 1)
+            for cid in batch:
+                with _lock:
+                    old = _market_cache.get(cid)
+                if old:
+                    rows[cid] = old[1]
+                    stale.add(cid)
+                else:
+                    failed.add(cid)
+        if n < len(batches) - 1:
+            sleep(PAUSE_BETWEEN_BATCHES)
+    return rows, stale, failed
+
+
 def analyze_symbols(symbols):
     """Return factual market/tokenomics snapshots keyed by base symbol.
 
-    Ambiguous symbol matches are resolved using CoinGecko market-cap rank from
-    one batched markets request. Missing/ambiguous data is explicitly marked.
+    Ambiguous symbol matches are resolved using CoinGecko market-cap rank.
+    Missing, stale or failed data is explicitly marked.
     """
     requested = sorted({str(s).upper().removesuffix("USDT") for s in symbols if s})
     if not requested:
@@ -69,29 +135,16 @@ def analyze_symbols(symbols):
         ids = sorted({coin_id for values in ids_by_symbol.values() for coin_id in values})
         if not ids:
             return {s: {"status": "CoinGecko mos loyihani topmadi"} for s in requested}
-        # Limit the batch to a safe API URL size; scanner alert batches are normally small.
-        ids = ids[:180]
-        rows = _cached(
-            ("markets", tuple(ids)),
-            300,
-            lambda: _get("/coins/markets", {
-                "vs_currency": "usd",
-                "ids": ",".join(ids),
-                "order": "market_cap_desc",
-                "per_page": 250,
-                "page": 1,
-                "sparkline": "false",
-                "price_change_percentage": "24h",
-            }),
-        )
-        if not isinstance(rows, list):
-            raise ValueError("CoinGecko markets format is invalid")
-        by_id = {str(row.get("id")): row for row in rows if isinstance(row, dict) and row.get("id")}
+        by_id, stale_ids, failed_ids = _market_rows(ids)
         result = {}
         for symbol in requested:
-            matches = [by_id[cid] for cid in ids_by_symbol.get(symbol, []) if cid in by_id]
+            candidate_ids = ids_by_symbol.get(symbol, [])
+            matches = [by_id[cid] for cid in candidate_ids if cid in by_id]
             if not matches:
-                result[symbol] = {"status": "CoinGecko bozor ma'lumoti topilmadi"}
+                if any(cid in failed_ids for cid in candidate_ids):
+                    result[symbol] = {"status": "Fundamental manba vaqtincha ishlamadi"}
+                else:
+                    result[symbol] = {"status": "CoinGecko bozor ma'lumoti topilmadi"}
                 continue
             # CoinGecko symbol collisions are resolved transparently by the strongest market-cap rank.
             matches.sort(key=lambda x: (x.get("market_cap_rank") is None, x.get("market_cap_rank") or 10**9))
@@ -110,6 +163,7 @@ def analyze_symbols(symbols):
                 circulating_pct = None
             result[symbol] = {
                 "status": "ok",
+                "stale": str(row.get("id")) in stale_ids,
                 "name": row.get("name"),
                 "market_cap": market_cap,
                 "fdv": fdv,
@@ -140,8 +194,9 @@ def format_snapshot(symbol, item):
     circ = f"{item['circulating_pct']:.1f}%" if item.get("circulating_pct") is not None else "—"
     change = f"{item['change_24h']:+.2f}%" if item.get("change_24h") is not None else "—"
     flags = "; ".join(item.get("flags") or []) or "aniq tokenomics ogohlantirishi yo'q"
+    stale = " (eskirgan ma'lumot)" if item.get("stale") else ""
     return (
-        f"• {symbol} ({item.get('name') or 'nomi yo‘q'}): MC {money(item.get('market_cap'))}; "
+        f"• {symbol} ({item.get('name') or 'nomi yo‘q'}){stale}: MC {money(item.get('market_cap'))}; "
         f"FDV {money(item.get('fdv'))}; FDV/MC {ratio}; rank {rank}; "
         f"muomaladagi supply {circ}; 24h hajm {money(item.get('volume_24h'))}; "
         f"24h o'zgarish {change}.\n  Tekshiruv: {flags}"
