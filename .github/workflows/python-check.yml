@@ -15,4 +15,4 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install -r requirements.txt
-      - run: python -m compileall -q app.py market_scanner.py sharia_filter.py
+      - run: python -m compileall -q app.py market_scanner.py fundamental_scanner.py signal_tracker.py backtest.py market_scanner.py sharia_filter.py
