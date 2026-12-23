@@ -8,6 +8,7 @@ import json, logging, math, os, re, threading
 import requests
 import market_scanner
 import fundamental_scanner
+import signal_tracker
 import psycopg
 from telegram import Update, ReplyKeyboardMarkup
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
@@ -111,6 +112,8 @@ def init_db():
         if conn.execute("SELECT COUNT(*) FROM watchlist").fetchone()[0] == 0:
             for symbol in load_seed_watchlist():
                 conn.execute("INSERT INTO watchlist (symbol) VALUES (%s) ON CONFLICT DO NOTHING", (symbol,))
+
+    signal_tracker.init_db(DATABASE_URL)
 
 def get_watchlist():
     with db() as conn:
@@ -1503,6 +1506,13 @@ async def market_scan(context: ContextTypes.DEFAULT_TYPE):
     fresh_confirmed = checked_confirmed
     fresh_early = checked_early
 
+    # Persist early candidates so 4h/1d confirmation is checked after later candle closes.
+    if fresh_early:
+        try:
+            await asyncio.to_thread(signal_tracker.add_candidates, DATABASE_URL, fresh_early)
+        except Exception:
+            logger.exception("Could not persist early signal candidates")
+
 
     if not fresh_early and not fresh_confirmed and not quality_excluded and not gold_tokens:
         logger.info(
@@ -1601,6 +1611,98 @@ async def market_scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE
         "✅ Skaner bajarildi. Yangi erta yoki tasdiqlangan signal bo'lsa, alohida xabar yuborildi. "
         "Oldin yuborilgan ayni sham signali takrorlanmaydi."
     )
+
+
+def _check_persisted_early_candidate(candidate):
+    """Recheck a tracked early signal using only fully closed Binance Spot candles."""
+    symbol = candidate["symbol"]
+    metrics = {
+        interval: market_scanner._timeframe_metrics(symbol, interval)
+        for interval in ("15m", "1h", "4h", "1d")
+    }
+    short = metrics["15m"]
+    hourly = metrics["1h"]
+    four_hour = metrics["4h"]
+    daily = metrics["1d"]
+    if short["close_ms"] <= candidate["last_15m_close"]:
+        return None
+
+    # Persist progress only after all four timeframes were fetched and validated.
+    signal_tracker.update_progress(
+        DATABASE_URL, symbol, short["close_ms"], four_hour["close_ms"], daily["close_ms"]
+    )
+    sm = short["metrics"]
+    early_still_valid = (
+        short["score"] >= 3 and hourly["score"] >= 0
+        and sm["close"] > sm["ema20"] and sm["macd_hist"] > 0
+    )
+    weighted = (
+        short["score"] + hourly["score"] * 2
+        + four_hour["score"] * 3 + daily["score"] * 4
+    )
+    technical_confirmed = (
+        early_still_valid and four_hour["score"] >= 2
+        and daily["score"] >= 1 and weighted >= 15
+    )
+    if not technical_confirmed:
+        return {
+            "symbol": symbol, "technical_confirmed": False,
+            "score_15m": short["score"], "score_1h": hourly["score"],
+            "score_4h": four_hour["score"], "score_1d": daily["score"],
+            "consensus": weighted, "price": sm["close"],
+        }
+
+    base_symbol = symbol.removesuffix("USDT")
+    snapshot = fundamental_scanner.analyze_symbols([symbol]).get(base_symbol, {})
+    gate = fundamental_scanner.evaluate_candidate(snapshot)
+    return {
+        "symbol": symbol, "technical_confirmed": bool(gate.get("eligible_confirmed")),
+        "fundamental_reason": gate.get("reason"),
+        "score_15m": short["score"], "score_1h": hourly["score"],
+        "score_4h": four_hour["score"], "score_1d": daily["score"],
+        "consensus": weighted, "price": sm["close"],
+        "candle_4h": four_hour["close_ms"], "candle_1d": daily["close_ms"],
+    }
+
+
+async def monitor_early_signals(context: ContextTypes.DEFAULT_TYPE):
+    """Promote persisted early candidates only after fresh 4-TF and fundamental confirmation."""
+    try:
+        pending = await asyncio.to_thread(signal_tracker.list_pending, DATABASE_URL, 30)
+        expired = await asyncio.to_thread(signal_tracker.expire_old, DATABASE_URL)
+        if expired:
+            logger.info("Expired %s early-signal candidates after 72 hours", expired)
+    except Exception:
+        logger.exception("Could not load persistent early-signal candidates")
+        return
+
+    for candidate in pending:
+        symbol = candidate["symbol"]
+        try:
+            checked = await asyncio.to_thread(_check_persisted_early_candidate, candidate)
+            if not checked:
+                continue
+            if not checked.get("technical_confirmed"):
+                continue
+            message = (
+                "✅ TASDIQLANGAN SPOT SIGNAL — kuzatuv tasdig'i\n"
+                f"• Juftlik: {symbol}\n"
+                f"• Binance Spot narxi: {checked['price']:,.8g} USD\n"
+                f"• 15m / 1h / 4h / 1d: "
+                f"{checked['score_15m']:+d} / {checked['score_1h']:+d} / "
+                f"{checked['score_4h']:+d} / {checked['score_1d']:+d}\n"
+                f"• Vaznli kelishuv: {checked['consensus']:+d}\n"
+                "• Fundamental filtr: tasdiqdan o'tdi\n"
+                "• Tasdiq faqat yangi yopilgan shamlar asosida olindi.\n\n"
+                "Bu avtomatik order yoki xarid ko'rsatmasi emas; entry/stop/foyda kafolati yo'q. "
+                "Shariatga muvofiqlik mustaqil tekshiriladi."
+            )
+            # Mark first to prevent duplicate notifications if Telegram delivery is retried.
+            await asyncio.to_thread(signal_tracker.mark_confirmed, DATABASE_URL, symbol)
+            await context.bot.send_message(chat_id=OWNER_CHAT_ID, text=message)
+        except Exception:
+            logger.exception("Early-signal follow-up failed for %s", symbol)
+
 
 async def monitor_market(context: ContextTypes.DEFAULT_TYPE):
     old_states = context.application.bot_data.setdefault("last_status", {})
@@ -1872,6 +1974,7 @@ def main():
         if _next <= _now:
             _next += timedelta(minutes=15)
         app.job_queue.run_repeating(market_scan, interval=900, first=max(5, (_next - _now).total_seconds()), name="market-scan")
+        app.job_queue.run_repeating(monitor_early_signals, interval=600, first=120, name="early-signal-follow-up")
         schedule_daily_report(app.job_queue, get_setting("daily_report_time", "08:00"))
     else: logger.error("JobQueue unavailable; scheduled reports disabled")
     port = int(os.getenv("PORT", "10000"))
