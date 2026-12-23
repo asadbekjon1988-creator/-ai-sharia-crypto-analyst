@@ -1529,7 +1529,7 @@ async def market_scan(context: ContextTypes.DEFAULT_TYPE):
 
 @owner_only
 async def market_scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not sharia_filter.reviewed_pairs():
+    if False:  # Ro'yxat majburiy emas; skaner har doim ishlaydi
         await update.message.reply_text(
             "Sharia tekshiruvidan o'tgan coinlar ro'yxati bo'sh. /whitelist orqali holatni ko'ring. "
             "Ro'yxat to'ldirilmaguncha bozor skaneri ishlamaydi."
