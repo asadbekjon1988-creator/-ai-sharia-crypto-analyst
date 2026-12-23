@@ -1,3 +1,17 @@
 {
-  "assets": []
+  "assets": [],
+  "_schema": {
+    "required_fields": [
+      "symbol",
+      "status",
+      "reviewed",
+      "reviewer",
+      "source",
+      "review_date",
+      "valid_until"
+    ],
+    "status_value": "approved",
+    "date_format": "YYYY-MM-DD",
+    "note": "Faqat vakolatli Sharia tekshiruvi manbasi va amal qilish muddati hujjatlashtirilgan aktivlarni kiriting. Bot Sharia hukmini bermaydi."
+  }
 }
