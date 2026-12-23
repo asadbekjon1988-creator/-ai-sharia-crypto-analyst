@@ -132,7 +132,22 @@ def analyze_symbols(symbols):
         return {}
     try:
         index = _coin_index()
-        ids_by_symbol = {s: index.get(s, []) for s in requested}
+        # Exact IDs avoid ticker collisions; every configured ID is checked
+        # against CoinGecko's current active coin list before it is used.
+        exact_ids = {
+            "BTC": "bitcoin", "ETH": "ethereum", "BNB": "binancecoin",
+            "SOL": "solana", "XRP": "ripple", "ADA": "cardano",
+            "DOGE": "dogecoin", "AVAX": "avalanche-2",
+            "LINK": "chainlink", "LTC": "litecoin",
+            "PAXG": "pax-gold", "XAUT": "tether-gold",
+            "TRUMP": "official-trump",
+        }
+        known_ids = {coin_id for values in index.values() for coin_id in values}
+        ids_by_symbol = {
+            s: ([exact_ids[s]] if s in exact_ids and exact_ids[s] in known_ids
+                else ([] if s in exact_ids else index.get(s, [])))
+            for s in requested
+        }
         ids = sorted({coin_id for values in ids_by_symbol.values() for coin_id in values})
         if not ids:
             return {s: {"status": "CoinGecko mos loyihani topmadi"} for s in requested}
@@ -185,10 +200,15 @@ def analyze_symbols(symbols):
             )
             name_lower = str(row.get("name") or "").lower()
             coin_id_lower = str(row.get("id") or "").lower()
-            asset_type = "tokenized_stock" if any(
+            if str(row.get("id") or "") in ("pax-gold", "tether-gold"):
+                asset_type = "gold_backed_token"
+            elif any(
                 marker in name_lower or marker in coin_id_lower
                 for marker in ("tokenized stock", "tokenised stock", "bstocks", "xstock")
-            ) else "crypto"
+            ):
+                asset_type = "tokenized_stock"
+            else:
+                asset_type = "crypto"
             result[symbol] = {
                 "status": "ok",
                 "stale": market_data_stale,
@@ -217,15 +237,18 @@ def analyze_symbols(symbols):
 def evaluate_candidate(item):
     """Conservative gate: stale/unknown fundamentals and tokenized stocks cannot be crypto-confirmed."""
     if not item or item.get("status") != "ok":
-        return {"eligible_early": False, "eligible_confirmed": False,
+        return {"eligible_early": False, "eligible_confirmed": False, "eligible_gold": False,
                 "reason": (item or {}).get("status", "fundamental ma'lumot yo'q")}
     if item.get("asset_type") == "tokenized_stock":
-        return {"eligible_early": False, "eligible_confirmed": False,
+        return {"eligible_early": False, "eligible_confirmed": False, "eligible_gold": False,
                 "reason": "tokenlashtirilgan aksiya; kripto signalidan alohida"}
+    if item.get("asset_type") == "gold_backed_token":
+        return {"eligible_early": False, "eligible_confirmed": False, "eligible_gold": True,
+                "reason": "oltin bilan ta'minlangan token; alohida kuzatuv toifasi"}
     if item.get("stale"):
         age = item.get("updated_age_hours")
         age_text = f"{age:.1f} soat" if isinstance(age, (int, float)) else "noma'lum vaqt"
-        return {"eligible_early": False, "eligible_confirmed": False,
+        return {"eligible_early": False, "eligible_confirmed": False, "eligible_gold": False,
                 "reason": f"fundamental ma'lumot eskirgan ({age_text})"}
     reasons = []
     ratio = item.get("fdv_mc_ratio")
@@ -241,6 +264,7 @@ def evaluate_candidate(item):
     return {
         "eligible_early": True,
         "eligible_confirmed": not reasons,
+        "eligible_gold": False,
         "reason": "; ".join(reasons) if reasons else "asosiy fundamental sifat filtri o'tdi",
     }
 
