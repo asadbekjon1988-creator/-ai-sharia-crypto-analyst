@@ -397,7 +397,8 @@ def get_binance_klines(symbol, interval, limit=120):
             open_ms, close_ms = int(row[0]), int(row[6])
             # Binance closeTime inclusive bo'ladi: openTime + interval - 1 ms.
             # Exchange qaytargan yopilish vaqti kutilgan chegaraga mos bo'lmasa,
-            # shamni qabul qilmaymiz; hali yopilmagan sham ham chiqarib tashlanadi.            expected_close_ms = open_ms + widths[interval] - 1
+            # shamni qabul qilmaymiz; hali yopilmagan sham ham chiqarib tashlanadi.
+            expected_close_ms = open_ms + widths[interval] - 1
             if close_ms != expected_close_ms or close_ms >= now_ms:                continue
             o, high, low, close, quote_volume = map(float, (row[1], row[2], row[3], row[4], row[7]))
         except (TypeError, ValueError, IndexError):
@@ -1196,7 +1197,8 @@ async def add_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     symbol = context.args[0].upper()
     if symbol not in COIN_IDS:
         await update.message.reply_text("Qo'llab-quvvatlanadigan juftliklar: " + ", ".join(COIN_IDS)); return
-    if symbol in get_watchlist():        await update.message.reply_text(f"{symbol} allaqachon ro'yxatda."); return
+    if symbol in get_watchlist():
+        await update.message.reply_text(f"{symbol} allaqachon ro'yxatda."); return
     add_watchlist(symbol)
     await update.message.reply_text(f"{symbol} PostgreSQL ro'yxatiga qo'shildi.")
 @owner_only
@@ -1471,7 +1473,6 @@ async def market_scan(context: ContextTypes.DEFAULT_TYPE):
 
     # 3-bosqich: fundamental yangiligi, aktiv turi va tokenomics xavflari.
     quality_excluded = []
-    quality_notes = {}
     checked_early = []
     checked_confirmed = []
     for item in original_candidates:
@@ -1482,7 +1483,6 @@ async def market_scan(context: ContextTypes.DEFAULT_TYPE):
             checked_confirmed.append(item)
         elif gate["eligible_early"]:
             item["quality_note"] = gate["reason"]
-            quality_notes[item["symbol"]] = gate["reason"]
             checked_early.append(item)
         else:
             quality_excluded.append((item["symbol"], gate["reason"]))
