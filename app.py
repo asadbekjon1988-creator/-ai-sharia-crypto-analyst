@@ -1429,8 +1429,7 @@ async def market_scan(context: ContextTypes.DEFAULT_TYPE):
         snapshot = fundamentals.get(base_symbol, {})
         gate = fundamental_scanner.evaluate_candidate(snapshot)
         if gate.get("eligible_gold"):
-            item["quality_note"] = gate["reason"]
-            gold_tokens.append(item)
+            continue
         elif gate["eligible_confirmed"] and item in fresh_confirmed:
             checked_confirmed.append(item)
         elif gate["eligible_early"]:
@@ -1519,7 +1518,7 @@ async def market_scan(context: ContextTypes.DEFAULT_TYPE):
         "3-bosqich: fundamental yangiligi, aktiv turi va tokenomics filtri; eskirgan/noaniq ma'lumot holat bo'limidan chiqariladi.",
         "4-bosqich: keyingi yopilgan shamda qayta kuzatish; holat avtomatik order emas.",
         "Bu avtomatik savdo emas, order/entry/stop ko'rsatmasi emas va foyda kafolati bermaydi.",
-        "Shariatga muvofiqlik mustaqil tekshiriladi."
+        "Sharia tekshiruvi: bot tomonidan tasdiqlanmagan, o'zingiz tekshiring."
     ])
     message = "\n".join(lines)
     try:
@@ -1631,7 +1630,7 @@ async def monitor_early_signals(context: ContextTypes.DEFAULT_TYPE):
                 "• Fundamental filtr: tasdiqdan o'tdi\n"
                 "• Tasdiq faqat yangi yopilgan shamlar asosida olindi.\n\n"
                 "Bu avtomatik order yoki xarid ko'rsatmasi emas; entry/stop/foyda kafolati yo'q. "
-                "Shariatga muvofiqlik mustaqil tekshiriladi."
+                "Sharia tekshiruvi: bot tomonidan tasdiqlanmagan, o'zingiz tekshiring."
             )
             # Mark first to prevent duplicate notifications if Telegram delivery is retried.
             await asyncio.to_thread(signal_tracker.mark_confirmed, DATABASE_URL, symbol)
