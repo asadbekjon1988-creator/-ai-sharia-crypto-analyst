@@ -4,6 +4,7 @@ Uses CoinGecko public coin metadata and market statistics only. It does not
 produce buy/sell recommendations or claim Sharia compliance.
 """
 from collections import defaultdict
+from datetime import datetime, timezone
 from time import monotonic, sleep
 import logging
 import threading
@@ -146,8 +147,14 @@ def analyze_symbols(symbols):
                 else:
                     result[symbol] = {"status": "CoinGecko bozor ma'lumoti topilmadi"}
                 continue
-            # CoinGecko symbol collisions are resolved transparently by the strongest market-cap rank.
-            matches.sort(key=lambda x: (x.get("market_cap_rank") is None, x.get("market_cap_rank") or 10**9))
+            # Ticker collisions are not guessed: a wrong CoinGecko project match can corrupt the fundamental check.
+            if len(matches) > 1:
+                result[symbol] = {
+                    "status": "Ticker bir nechta CoinGecko loyihasiga mos; aniq identifikatsiya kerak",
+                    "ambiguous": True,
+                    "candidate_names": [str(x.get("name") or x.get("id")) for x in matches[:5]],
+                }
+                continue
             row = matches[0]
             market_cap = row.get("market_cap")
             fdv = row.get("fully_diluted_valuation")
@@ -161,9 +168,32 @@ def analyze_symbols(symbols):
                 circulating_pct = row["circulating_supply"] / row["total_supply"] * 100
             else:
                 circulating_pct = None
+            updated_at = row.get("last_updated")
+            updated_age_hours = None
+            if updated_at:
+                try:
+                    parsed = datetime.fromisoformat(str(updated_at).replace("Z", "+00:00"))
+                    if parsed.tzinfo is None:
+                        parsed = parsed.replace(tzinfo=timezone.utc)
+                    updated_age_hours = max(0.0, (datetime.now(timezone.utc) - parsed).total_seconds() / 3600)
+                except (TypeError, ValueError):
+                    updated_age_hours = None
+            market_data_stale = (
+                str(row.get("id")) in stale_ids
+                or updated_age_hours is None
+                or updated_age_hours > 24
+            )
+            name_lower = str(row.get("name") or "").lower()
+            coin_id_lower = str(row.get("id") or "").lower()
+            asset_type = "tokenized_stock" if any(
+                marker in name_lower or marker in coin_id_lower
+                for marker in ("tokenized stock", "tokenised stock", "bstocks", "xstock")
+            ) else "crypto"
             result[symbol] = {
                 "status": "ok",
-                "stale": str(row.get("id")) in stale_ids,
+                "stale": market_data_stale,
+                "updated_age_hours": updated_age_hours,
+                "asset_type": asset_type,
                 "name": row.get("name"),
                 "market_cap": market_cap,
                 "fdv": fdv,
@@ -182,6 +212,37 @@ def analyze_symbols(symbols):
     except (requests.RequestException, ValueError, TypeError, KeyError, ZeroDivisionError):
         logging.getLogger(__name__).exception("Fundamental snapshot unavailable")
         return {s: {"status": "Fundamental manba vaqtincha ishlamadi"} for s in requested}
+
+
+def evaluate_candidate(item):
+    """Conservative gate: stale/unknown fundamentals and tokenized stocks cannot be crypto-confirmed."""
+    if not item or item.get("status") != "ok":
+        return {"eligible_early": False, "eligible_confirmed": False,
+                "reason": (item or {}).get("status", "fundamental ma'lumot yo'q")}
+    if item.get("asset_type") == "tokenized_stock":
+        return {"eligible_early": False, "eligible_confirmed": False,
+                "reason": "tokenlashtirilgan aksiya; kripto signalidan alohida"}
+    if item.get("stale"):
+        age = item.get("updated_age_hours")
+        age_text = f"{age:.1f} soat" if isinstance(age, (int, float)) else "noma'lum vaqt"
+        return {"eligible_early": False, "eligible_confirmed": False,
+                "reason": f"fundamental ma'lumot eskirgan ({age_text})"}
+    reasons = []
+    ratio = item.get("fdv_mc_ratio")
+    circ = item.get("circulating_pct")
+    change = item.get("change_24h")
+    if isinstance(ratio, (int, float)) and ratio >= 2:
+        reasons.append("FDV/MC 2x yoki yuqori")
+    if isinstance(circ, (int, float)) and circ < 30:
+        reasons.append("muomaladagi supply 30% dan kam")
+    if isinstance(change, (int, float)) and abs(change) >= 100:
+        reasons.append("24 soatlik o'zgarish juda keskin (100% yoki ko'p)")
+    # Missing max supply is shown as a caveat, not treated as proof of a bad project.
+    return {
+        "eligible_early": True,
+        "eligible_confirmed": not reasons,
+        "reason": "; ".join(reasons) if reasons else "asosiy fundamental sifat filtri o'tdi",
+    }
 
 
 def format_snapshot(symbol, item):
