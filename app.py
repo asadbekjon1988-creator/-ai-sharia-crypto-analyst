@@ -796,7 +796,8 @@ def validate_market_inputs(symbol, spot, spot_age, consensus_result):
     warnings = []
     discrepancies = {}
     binance_price = None
-    okx_price = None    coinbase_price = None
+    okx_price = None
+    coinbase_price = None
     if spot_age is None or spot_age > 15 * 60:
         issues.append("CoinGecko joriy narxi eskirgan")
     # Binance Spot is the primary candle source and a mandatory live-price cross-check.
