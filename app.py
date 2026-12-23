@@ -1067,7 +1067,8 @@ def format_tavsiya_scenario(symbol, data):
                   "Ta’limiy ssenariy bekor qilindi; darajalar chiqarilmadi."]
         return "\n".join(lines)
 
-    rows = get_klines(symbol, "4h")
+    # Entry/SL/TP faqat Binance Spot yopilgan 4h shamlaridan hisoblanadi.
+    rows = get_binance_klines(symbol, "4h")
     highs = [float(row[2]) for row in rows]
     lows = [float(row[3]) for row in rows]
     w = 3
@@ -1082,22 +1083,31 @@ def format_tavsiya_scenario(symbol, data):
     trend = "O‘sish" if score >= 10 else ("Pasayish" if score <= -10 else "Aralash")
     strength = "Kuchli" if abs(score) >= 25 else ("O‘rtacha" if abs(score) >= 10 else "Zaif")
     virtual_entry = price
-    if trend == "O‘sish" and support is not None and price > support:
+    # Spot faqat yuqoriga yo'naltirilgan ssenariy: pasayishda short yo'q.
+    # Darajalar faqat to'liq 4 TF tekshiruvi, yaqin support va 2R maqsadni
+    # qoplaydigan resistance mavjud bo'lsa chiqariladi.
+    if (trend == "O‘sish" and support is not None and resistance is not None
+            and price > support and resistance > price):
         risk = price - support
         stop = support
         tp1, tp2 = price + risk, price + 2*risk
-        status = "KUTISH — ijobiy ta’limiy senariy"
+        if risk > 0 and resistance >= tp2:
+            status = "KUTISH — ijobiy spot ssenariy; tasdiqni kuting"
+        else:
+            risk = None
+            stop = tp1 = tp2 = None
+            status = "KUTISH — resistance 1:2 maqsadni tasdiqlamaydi"
     else:
         risk = None
         stop = tp1 = tp2 = None
         status = ("KUTISH — pasayish trend: spot rejimida short signal chiqarilmaydi"
-                  if trend == "Pasayish" else "KUTISH — aniq zona topilmadi")
+                  if trend == "Pasayish" else "KUTISH — support/resistance darajalari yetarli emas")
 
     def money(v):
         return "$" + fmt(v) if v is not None else "—"
 
     lines = [
-        f"📌 {symbol} — {'TAVSIYA' if risk is not None else 'TAHLIL'} (ta’limiy)",
+        f"📌 {symbol} — {'SPOT SENARIY' if risk is not None else 'SPOT TAHLIL'} (ta’limiy)",
         "",
         f"💰 Narx: {money(price)}",
         f"📈 Trend: {trend} · kuchi: {strength}",
@@ -1107,7 +1117,7 @@ def format_tavsiya_scenario(symbol, data):
     ]
     if risk is not None:
         lines += [
-            "🎯 Darajalar (ta’limiy)",
+            "🎯 Spot darajalari (faqat ta’limiy ssenariy)",
             f"• Kirish: {money(virtual_entry)}",
             f"• Stop-Loss: {money(stop)}",
             f"• TP1: {money(tp1)}",
