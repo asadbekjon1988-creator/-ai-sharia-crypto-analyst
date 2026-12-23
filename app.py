@@ -44,16 +44,27 @@ _OKX_REQUEST_INTERVAL = 0.20
 _okx_request_lock = threading.Lock()
 _okx_last_request_at = [0.0]
 
+_error_cache = {}
+
 def cached_get(key, ttl, fetch):
-    """Natijani ttl soniyagacha saqlaydi. Xato bo'lsa hech narsa saqlanmaydi."""
+    """Natijani ttl soniyagacha saqlaydi. Xato bo'lsa 60 soniya qayta so'rov yubormaydi (CoinGecko 429 oldini olish)."""
     now = monotonic()
     with _cache_lock:
         hit = _cache.get(key)
         if hit and now - hit[0] < ttl:
             return hit[1]
-    value = fetch()
+        err = _error_cache.get(key)
+        if err and now - err[0] < 60:
+            raise err[1]
+    try:
+        value = fetch()
+    except Exception as exc:
+        with _cache_lock:
+            _error_cache[key] = (monotonic(), exc)
+        raise
     with _cache_lock:
         _cache[key] = (monotonic(), value)
+        _error_cache.pop(key, None)
     return value
 
 def _flipped(old_a, old_b, new_a, new_b):
@@ -175,19 +186,6 @@ def list_journal(limit):
             "FROM journal ORDER BY id DESC LIMIT %s", (limit,)).fetchall()
     return [{"id": r[0], "symbol": r[1], "note": r[2], "created_at": r[3]} for r in rows]
 
-def load_allowlist():
-    """Legacy seed-file reader; runtime watchlist is in PostgreSQL."""
-    try:
-        data = json.loads(WATCHLIST_FILE.read_text(encoding="utf-8"))
-        if not isinstance(data, dict): return {}
-        symbols = data.get("symbols", [])
-        if not isinstance(symbols, list): return {}
-        valid = {x.upper() for x in symbols if isinstance(x, str) and x.upper() in COIN_IDS and sharia_filter.is_reviewed_pair(x.upper())}
-        return {x: {"symbol": x} for x in valid}
-    except (OSError, json.JSONDecodeError, TypeError) as exc:
-        logger.error("Seed watchlist load failed: %s", exc)
-        return {}
-
 def load_watchlist():
     return get_watchlist()
 
@@ -235,9 +233,6 @@ def get_klines(symbol, interval, limit=120):
     if not coin_id: raise ValueError('CoinGecko xaritasida aktiv topilmadi')
     if interval == '4h':
         days, candle_ms, max_age_ms = '30', 4 * 60 * 60 * 1000, 8 * 60 * 60 * 1000
-    elif interval == '4d':
-        # CoinGecko Demo OHLC: 31 kundan katta davrlar 4 kunlik sham qaytaradi.
-        days, candle_ms, max_age_ms = '365', 4 * 24 * 60 * 60 * 1000, 5 * 24 * 60 * 60 * 1000
     else: raise ValueError('Qo‘llab-quvvatlanmaydigan vaqt oralig‘i')
     raw = cached_get(
         ("ohlc", symbol.upper(), interval), OHLC_CACHE_SECONDS,
@@ -796,7 +791,11 @@ def get_coinbase_spot_price(symbol):
         price = float(body.get("price") or 0)
         if price <= 0:
             raise ValueError("Coinbase ticker narxi noto'g'ri")
-        return price, int(datetime.now(timezone.utc).timestamp())
+        try:
+            fetched = int(datetime.fromisoformat(str(body.get("time")).replace("Z", "+00:00")).timestamp())
+        except (TypeError, ValueError):
+            fetched = int(datetime.now(timezone.utc).timestamp())
+        return price, fetched
     price, fetched_at = cached_get(("coinbase_spot", product), 60, fetch)
     age = max(0, int(datetime.now(timezone.utc).timestamp()) - fetched_at)
     return price, age
@@ -922,7 +921,7 @@ def analyze(symbol, include_extra=True):
     validation = validate_market_inputs(symbol, spot, age, consensus_result)
     consensus_text = format_consensus_report(symbol, consensus_result, market_type="spot")
     validation_text = (
-        "\n🛡 Ma'lumot tekshiruvi: " + ("O'TDI" if validation["valid"] else "O'TMADI — ssenariy bekor qilinadi")
+        "\n🛡 Ma'lumot tekshiruvi: " + ("O'TDI" if validation["valid"] else "O'TMADI — tahlil bekor qilinadi")
         + "\n• Timeframe mosligi: " + validation["alignment"]
         + ("\n• Tekshiruv izohi: " + "; ".join(i for i in validation["issues"] if i != validation["alignment"]) if any(i != validation["alignment"] for i in validation["issues"]) else "")
         + ("\n• Ogohlantirish: " + "; ".join(validation.get("warnings", [])) if validation.get("warnings") else "")
@@ -975,72 +974,11 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/data BTCUSDT — narx va manba ma'lumoti\n"
         "/journal [SYMBOL] izoh — qaror jurnali (oxirgi 10 ta: /journal)\n"
         "/learn — indikatorlar haqida qisqa qo'llanma\n"
-        "📌 Tavsiya — tugma: kuzatuv ro'yxati uchun ta'limiy virtual ssenariy (trend, support/resistance; real savdo tavsiyasi emas)\n"
+        "📌 Tavsiya — tugma: kuzatuv ro'yxati uchun ta'limiy ta’limiy holat (trend, support/resistance; savdo darajalari yo‘q)\n"
         "📊 Tahlil — tugma: batafsil tahlilni boshlash\n"
         "📋 Ro'yxat — tugma: kuzatuv ro'yxatini ko'rsatish\n"
         "/help — yordam"
     )
-
-def calculate_virtual_outcomes(entry, stop, tp1, tp2, trend, capital=100.0):
-    """Ta'limiy virtual hisob; real order bajarilmaydi. Komissiya round-trip."""
-    rate = float(os.getenv("VIRTUAL_COMMISSION_RATE", "0.001"))
-    if rate < 0 or rate > 0.05:
-        raise ValueError("VIRTUAL_COMMISSION_RATE 0..0.05 oralig'ida bo'lishi kerak")
-    if entry <= 0 or capital <= 0:
-        raise ValueError("Virtual kapital va kirish narxi musbat bo'lishi kerak")
-    direction = 1.0  # spot rejim: faqat long
-    quantity = capital / entry
-
-    def outcome(exit_price):
-        if exit_price is None or exit_price <= 0:
-            return None
-        gross = (exit_price - entry) * quantity * direction
-        entry_fee = capital * rate
-        exit_fee = quantity * exit_price * rate
-        fees = entry_fee + exit_fee
-        net = gross - fees
-        return {
-            "gross": gross, "fees": fees, "net": net,
-            "final_no_fee": capital + gross,
-            "final_with_fee": capital + net,
-            "fee_rate": rate,
-        }
-
-    return {
-        "capital": capital,
-        "tp1": outcome(tp1),
-        "tp2": outcome(tp2),
-        "sl": outcome(stop),
-        "quantity": quantity,
-        "risk_reward": (abs(tp2 - entry) / abs(stop - entry)
-                        if stop is not None and tp2 is not None and stop != entry else None),
-    }
-
-
-def format_virtual_money(value):
-    return f"{value:+.2f} $" if value is not None else "—"
-
-
-def format_virtual_results(results):
-    """Ixcham va o'qilishi oson virtual PnL hisoboti."""
-    if not results or any(results.get(k) is None for k in ("tp1", "tp2", "sl")):
-        return "\n💵 VIRTUAL NATIJA: hisoblanmadi — darajalar to'liq emas."
-    rate_pct = results["tp1"]["fee_rate"] * 100
-    capital = results["capital"]
-    lines = ["\n━━━━━━━━━━━━━━━━━━", "💵 VIRTUAL HISOB-KITOB",
-             f"Boshlang'ich kapital: USD {capital:.2f}",
-             f"Komissiya: {rate_pct:.3f}% kirish + {rate_pct:.3f}% chiqish",
-             "", "Natija | Sof PnL | Yakuniy kapital"]
-    for label, key in (("🎯 TP1", "tp1"), ("🏁 TP2", "tp2"), ("🛑 SL", "sl")):
-        item = results[key]
-        pnl_pct = item["net"] / capital * 100
-        lines.append(f"{label} | {format_virtual_money(item['net'])} ({pnl_pct:+.2f}%) | USD {item['final_with_fee']:.2f}")
-        lines.append(f"   Komissiya: USD {item['fees']:.2f}")
-    rr = results.get("risk_reward")
-    lines.extend(["", f"Risk/Foyda (TP2): 1:{rr:.2f}" if rr is not None else "Risk/Foyda: —",
-                  "ℹ️ Nazariy hisob: spread/slippage/ijro farqi kiritilmagan.",
-                  "Real savdo emas; foyda kafolati yoki shaxsiy tavsiya emas.", "━━━━━━━━━━━━━━━━━━"])
-    return "\n".join(lines)
 
 def timeframe_explanation(data):
     """Mavjud indikatorlardan daliliy qisqa izoh; AI uydirmasi yo'q."""
@@ -1058,7 +996,7 @@ def timeframe_explanation(data):
     return "\n".join(out) if out else "• Izoh uchun indikatorlar yetarli emas."
 
 def format_tavsiya_scenario(symbol, data):
-    """Ta'limiy ssenariy: qisqa, o'qilishi oson hisobot. Hisoblash mantiqi o'zgarmagan."""
+    """Ta'limiy tahlil: trend, kuch, support/resistance va indikatorlar. Savdo darajalari yo'q."""
     price = data.get("price")
     score = data.get("normalized")
     age = data.get("age")
@@ -1077,10 +1015,9 @@ def format_tavsiya_scenario(symbol, data):
         if reasons:
             lines.append("⚠️ Sabab: " + "; ".join(reasons))
         lines += ["", f"⌛ Ma’lumot yoshi: {age_min} daqiqa", "",
-                  "Ta’limiy ssenariy bekor qilindi; darajalar chiqarilmadi."]
+                  "Ta’limiy tahlil to'xtatildi; darajalar chiqarilmadi."]
         return "\n".join(lines)
 
-    # Entry/SL/TP faqat Binance Spot yopilgan 4h shamlaridan hisoblanadi.
     rows = get_binance_klines(symbol, "4h")
     highs = [float(row[2]) for row in rows]
     lows = [float(row[3]) for row in rows]
@@ -1093,71 +1030,36 @@ def format_tavsiya_scenario(symbol, data):
     resistances = [v for v in pivot_highs if v > price]
     support = max(supports) if supports else None
     resistance = min(resistances) if resistances else None
-    trend = "O‘sish" if score >= 10 else ("Pasayish" if score <= -10 else "Aralash")
-    strength = "Kuchli" if abs(score) >= 25 else ("O‘rtacha" if abs(score) >= 10 else "Zaif")
-    virtual_entry = price
-    # Spot faqat yuqoriga yo'naltirilgan ssenariy: pasayishda short yo'q.
-    # Darajalar faqat to'liq 4 TF tekshiruvi, yaqin support va 2R maqsadni
-    # qoplaydigan resistance mavjud bo'lsa chiqariladi.
-    if (trend == "O‘sish" and support is not None and resistance is not None
-            and price > support and resistance > price):
-        risk = price - support
-        stop = support
-        tp1, tp2 = price + risk, price + 2*risk
-        if risk > 0 and resistance >= tp2:
-            status = "KUTISH — ijobiy spot ssenariy; tasdiqni kuting"
-        else:
-            risk = None
-            stop = tp1 = tp2 = None
-            status = "KUTISH — resistance 1:2 maqsadni tasdiqlamaydi"
+    if score >= 10:
+        trend, holat = "O‘sish", "Ko‘tarilish tomon moyillik (tasdiqlanmagan)"
+    elif score <= -10:
+        trend, holat = "Pasayish", "Pasayish tomon moyillik (tasdiqlanmagan)"
     else:
-        risk = None
-        stop = tp1 = tp2 = None
-        status = ("KUTISH — pasayish trend: spot rejimida short signal chiqarilmaydi"
-                  if trend == "Pasayish" else "KUTISH — support/resistance darajalari yetarli emas")
+        trend, holat = "Aralash", "Aralash / noaniq"
+    strength = "Kuchli" if abs(score) >= 25 else ("O‘rtacha" if abs(score) >= 10 else "Zaif")
 
     def money(v):
         return "$" + fmt(v) if v is not None else "—"
 
     lines = [
-        f"📌 {symbol} — {'SPOT SENARIY' if risk is not None else 'SPOT TAHLIL'} (ta’limiy)",
+        f"📌 {symbol} — SPOT TAHLIL (ta’limiy)",
         "",
         f"💰 Narx: {money(price)}",
         f"📈 Trend: {trend} · kuchi: {strength}",
-        f"🧭 Holat: {status}",
+        f"🧭 Kuzatuv holati: {holat}",
         f"🛡 Tasdiq: {validation.get('alignment', 'Aniqlanmadi')}",
         "",
-    ]
-    if risk is not None:
-        lines += [
-            "🎯 Spot darajalari (faqat ta’limiy ssenariy)",
-            f"• Kirish: {money(virtual_entry)}",
-            f"• Stop-Loss: {money(stop)}",
-            f"• TP1: {money(tp1)}",
-            f"• TP2: {money(tp2)}",
-            "• Risk/Foyda: 1:2 (TP2)",
-            "",
-        ]
-    lines += [
         f"📊 Support: {money(support)} · Resistance: {money(resistance)}",
         "",
         "🧩 Indikatorlar",
         timeframe_explanation(data),
         "",
-    ]
-    if risk is not None:
-        virtual = calculate_virtual_outcomes(virtual_entry, stop, tp1, tp2, trend, 100.0)
-        lines.append("💵 Virtual hisob (100 USD, komissiya bilan)")
-        for label, key in (("TP1", "tp1"), ("TP2", "tp2"), ("SL", "sl")):
-            item = virtual[key]
-            lines.append(f"• {label}: {item['net']:+.2f}$ → ${item['final_with_fee']:.2f}")
-        lines += ["ℹ️ Spred va slippage hisobga olinmagan.", ""]
-    lines += [
         f"⌛ Ma’lumot yoshi: {age // 60} daqiqa",
         "",
-        "⚠️ Ta’limiy kuzatuv. Real savdo tavsiyasi emas; shariat mosligi mustaqil tekshiriladi.",
+        "⚠️ Ta’limiy kuzatuv. Savdo darajasi, kirish yoki stop-loss emas; shariat mosligi mustaqil tekshiriladi.",
     ]
     return "\n".join(lines)
+
 
 @owner_only
 async def tavsiya_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1167,7 +1069,7 @@ async def tavsiya_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     selected = symbols[:8]
     await update.message.reply_text(
-        "⏳ Ta’limiy senariylar hisoblanmoqda: " + ", ".join(selected) +
+        "⏳ Ta’limiy tahlillar hisoblanmoqda: " + ", ".join(selected) +
         "\nQo‘shimcha orderbook so‘rovlari o‘tkazib yuboriladi — natija tezroq kelishi uchun."
     )
     completed = 0
@@ -1464,6 +1366,28 @@ async def journal_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"Saqlandi (#{entry_id}). Jurnalni ko'rish: /journal")
 
 
+async def send_long(bot, text, limit=3900):
+    """Telegram 4096 belgi limitidan oshmasligi uchun xabarni bo'lib yuboradi."""
+    parts, current = [], ""
+    for line in text.split("\n"):
+        while len(line) > limit:
+            if current:
+                parts.append(current)
+                current = ""
+            parts.append(line[:limit])
+            line = line[limit:]
+        candidate = line if not current else current + "\n" + line
+        if len(candidate) > limit:
+            parts.append(current)
+            current = line
+        else:
+            current = candidate
+    if current:
+        parts.append(current)
+    for part in parts:
+        await bot.send_message(chat_id=OWNER_CHAT_ID, text=part)
+
+
 async def market_scan(context: ContextTypes.DEFAULT_TYPE):
     """Faqat Sharia tekshiruvidan o'tgan aktivlarni Binance Spot'da skanerlaydi."""
     approved_pairs = sorted(sharia_filter.reviewed_pairs())
@@ -1541,7 +1465,7 @@ async def market_scan(context: ContextTypes.DEFAULT_TYPE):
         "",
     ]
     if fresh_confirmed:
-        lines.append("✅ TASDIQLANGAN TEXNIK SIGNAL")
+        lines.append("✅ TASDIQLANGAN TEXNIK HOLAT")
         for item in fresh_confirmed[:12]:
             lines.append(
                 f"• {item['symbol']} | {item['price']:,.8g} USD | "
@@ -1552,7 +1476,7 @@ async def market_scan(context: ContextTypes.DEFAULT_TYPE):
             lines.append(f"• Yana {len(fresh_confirmed) - 12} ta tasdiqlangan juftlik topildi.")
         lines.append("")
     if fresh_early:
-        lines.append("🟡 ERTA SIGNAL — hali yuqori timeframe tasdig'i yo'q")
+        lines.append("🟡 ERTA KUZATUV HOLATI — yuqori timeframe tasdig'i hali yo'q")
         for item in fresh_early[:12]:
             lines.append(
                 f"• {item['symbol']} | {item['price']:,.8g} USD | "
@@ -1560,7 +1484,7 @@ async def market_scan(context: ContextTypes.DEFAULT_TYPE):
                 + (f" | fundamental: {item['quality_note']}" if item.get("quality_note") else "")
             )
         if len(fresh_early) > 12:
-            lines.append(f"• Yana {len(fresh_early) - 12} ta erta signal topildi.")
+            lines.append(f"• Yana {len(fresh_early) - 12} ta erta holat topildi.")
         lines.append("")
     if gold_tokens:
         lines.append("🟨 OLTIN BILAN TA'MINLANGAN TOKENLAR — ALOHIDA KUZATUV")
@@ -1582,7 +1506,7 @@ async def market_scan(context: ContextTypes.DEFAULT_TYPE):
             seen_fundamental.add(symbol)
             fundamental_items.append((item["symbol"], fundamentals.get(symbol, {})))
     if quality_excluded:
-        lines.append("⛔ FUNDAMENTAL FILTRDAN O'TMAGAN — signal bo'limiga kiritilmadi")
+        lines.append("⛔ FUNDAMENTAL FILTRDAN O'TMAGAN — holat bo'limiga kiritilmadi")
         for symbol, reason in quality_excluded[:8]:
             lines.append(f"• {symbol}: {reason}")
         if len(quality_excluded) > 8:
@@ -1599,14 +1523,14 @@ async def market_scan(context: ContextTypes.DEFAULT_TYPE):
     lines.extend([
         "Filtr: faqat amaldagi Sharia tekshiruvi qayd etilgan Binance USDT Spot juftliklari; stablecoin va leverage tokenlar chiqarilgan.",
         "1-bosqich: 15m/1h momentum; 2-bosqich: 4 timeframe trend kelishuvi.",
-        "3-bosqich: fundamental yangiligi, aktiv turi va tokenomics filtri; eskirgan/noaniq ma'lumot signal bo'limidan chiqariladi.",
-        "4-bosqich: keyingi yopilgan shamda qayta kuzatish; signal avtomatik order emas.",
+        "3-bosqich: fundamental yangiligi, aktiv turi va tokenomics filtri; eskirgan/noaniq ma'lumot holat bo'limidan chiqariladi.",
+        "4-bosqich: keyingi yopilgan shamda qayta kuzatish; holat avtomatik order emas.",
         "Bu avtomatik savdo emas, order/entry/stop ko'rsatmasi emas va foyda kafolati bermaydi.",
         "Shariatga muvofiqlik mustaqil tekshiriladi."
     ])
     message = "\n".join(lines)
     try:
-        await context.bot.send_message(chat_id=OWNER_CHAT_ID, text=message)
+        await send_long(context.bot, message)
     except Exception:
         logger.exception("Full-market scanner notification failed")
 
@@ -1625,8 +1549,8 @@ async def market_scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE
     )
     await market_scan(context)
     await update.message.reply_text(
-        "✅ Skaner bajarildi. Yangi erta yoki tasdiqlangan signal bo'lsa, alohida xabar yuborildi. "
-        "Oldin yuborilgan ayni sham signali takrorlanmaydi."
+        "✅ Skaner bajarildi. Yangi erta yoki tasdiqlangan holat bo'lsa, alohida xabar yuborildi. "
+        "Oldin yuborilgan ayni sham holati takrorlanmaydi."
     )
 
 
@@ -1704,7 +1628,7 @@ async def monitor_early_signals(context: ContextTypes.DEFAULT_TYPE):
             if not checked.get("technical_confirmed"):
                 continue
             message = (
-                "✅ TASDIQLANGAN SPOT SIGNAL — kuzatuv tasdig'i\n"
+                "✅ TASDIQLANGAN SPOT KUZATUV HOLATI — tasdiq\n"
                 f"• Juftlik: {symbol}\n"
                 f"• Binance Spot narxi: {checked['price']:,.8g} USD\n"
                 f"• 15m / 1h / 4h / 1d: "
