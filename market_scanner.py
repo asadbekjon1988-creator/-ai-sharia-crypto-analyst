@@ -211,9 +211,12 @@ def _timeframe_metrics(symbol, interval):
     return {"score": score, "metrics": metrics, "close_ms": close_ms}
 
 
-def scan_market():
-    """Scan every eligible Binance USDT spot pair; deeper TFs only for early candidates."""
+def scan_market(allowed_symbols=None):
+    """Scan eligible Binance USDT spot pairs, optionally restricted to reviewed assets."""
     universe = market_universe()
+    if allowed_symbols is not None:
+        allowed = {str(symbol).upper() for symbol in allowed_symbols}
+        universe = [(symbol, volume) for symbol, volume in universe if symbol in allowed]
     early = []
     confirmed = []
     failed = 0
