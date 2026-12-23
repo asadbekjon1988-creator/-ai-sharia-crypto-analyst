@@ -1449,7 +1449,7 @@ async def market_scan(context: ContextTypes.DEFAULT_TYPE):
             logger.exception("Could not persist early signal candidates")
 
 
-    if not fresh_early and not fresh_confirmed and not quality_excluded and not gold_tokens:
+    if not fresh_early and not fresh_confirmed and not gold_tokens:
         logger.info(
             "Binance full-market scan complete: eligible=%s scanned=%s failed=%s early=%s confirmed=%s; no new alerts",
             result.get("eligible"), result.get("scanned"), result.get("failed"),
@@ -1466,36 +1466,36 @@ async def market_scan(context: ContextTypes.DEFAULT_TYPE):
     ]
     if fresh_confirmed:
         lines.append("✅ TASDIQLANGAN TEXNIK HOLAT")
-        for item in fresh_confirmed[:12]:
+        for item in fresh_confirmed[:5]:
             lines.append(
                 f"• {item['symbol']} | {item['price']:,.8g} USD | "
                 f"15m/1h/4h/1d: {item['score_15m']:+d}/{item['score_1h']:+d}/"
                 f"{item['score_4h']:+d}/{item['score_1d']:+d} | kelishuv: {item['consensus']:+d}"
             )
-        if len(fresh_confirmed) > 12:
-            lines.append(f"• Yana {len(fresh_confirmed) - 12} ta tasdiqlangan juftlik topildi.")
+        if len(fresh_confirmed) > 5:
+            lines.append(f"• Yana {len(fresh_confirmed) - 5} ta tasdiqlangan juftlik topildi.")
         lines.append("")
     if fresh_early:
         lines.append("🟡 ERTA KUZATUV HOLATI — yuqori timeframe tasdig'i hali yo'q")
-        for item in fresh_early[:12]:
+        for item in fresh_early[:5]:
             lines.append(
                 f"• {item['symbol']} | {item['price']:,.8g} USD | "
                 f"15m: {item['score_15m']:+d} | 1h: {item['score_1h']:+d}"
                 + (f" | fundamental: {item['quality_note']}" if item.get("quality_note") else "")
             )
-        if len(fresh_early) > 12:
-            lines.append(f"• Yana {len(fresh_early) - 12} ta erta holat topildi.")
+        if len(fresh_early) > 5:
+            lines.append(f"• Yana {len(fresh_early) - 5} ta erta holat topildi.")
         lines.append("")
     if gold_tokens:
         lines.append("🟨 OLTIN BILAN TA'MINLANGAN TOKENLAR — ALOHIDA KUZATUV")
-        for item in gold_tokens[:8]:
+        for item in gold_tokens[:3]:
             lines.append(
                 f"• {item['symbol']} | {item['price']:,.8g} USD | "
                 f"15m: {item['score_15m']:+d} | 1h: {item['score_1h']:+d} | "
                 "oltin tokeni; oddiy kripto signali hisoblanmaydi"
             )
-        if len(gold_tokens) > 8:
-            lines.append(f"• Yana {len(gold_tokens) - 8} ta oltin tokeni alohida kuzatuvda.")
+        if len(gold_tokens) > 3:
+            lines.append(f"• Yana {len(gold_tokens) - 3} ta oltin tokeni alohida kuzatuvda.")
         lines.append("")
 
     fundamental_items = []
@@ -1505,19 +1505,12 @@ async def market_scan(context: ContextTypes.DEFAULT_TYPE):
         if symbol not in seen_fundamental:
             seen_fundamental.add(symbol)
             fundamental_items.append((item["symbol"], fundamentals.get(symbol, {})))
-    if quality_excluded:
-        lines.append("⛔ FUNDAMENTAL FILTRDAN O'TMAGAN — holat bo'limiga kiritilmadi")
-        for symbol, reason in quality_excluded[:8]:
-            lines.append(f"• {symbol}: {reason}")
-        if len(quality_excluded) > 8:
-            lines.append(f"• Yana {len(quality_excluded) - 8} ta aktiv filtrdan o'tmadi.")
-        lines.append("")
     if fundamental_items:
         lines.append("📚 FUNDAMENTAL TEKSHIRUV (CoinGecko)")
-        for symbol, snapshot in fundamental_items[:8]:
+        for symbol, snapshot in fundamental_items[:3]:
             lines.append(fundamental_scanner.format_snapshot(symbol, snapshot))
-        if len(fundamental_items) > 8:
-            lines.append(f"• Yana {len(fundamental_items) - 8} ta coin bo'yicha fundamental ma'lumot ichki tekshirildi.")
+        if len(fundamental_items) > 3:
+            lines.append(f"• Yana {len(fundamental_items) - 3} ta coin bo'yicha fundamental ma'lumot ichki tekshirildi.")
         lines.append("Fundamental ma'lumot — bozor statistikasi; loyiha sifati yoki shariat hukmi bo'yicha yakuniy xulosa emas.")
 
     lines.extend([
@@ -1809,25 +1802,6 @@ async def daily_report(context: ContextTypes.DEFAULT_TYPE):
         await context.bot.send_message(chat_id=OWNER_CHAT_ID, text=digest)
     except Exception:
         logger.exception("Daily market digest delivery failed")
-
-    symbols = get_watchlist()
-    if not symbols:
-        logger.info("Daily technical report skipped: watchlist is empty")
-        return
-
-    try:
-        await context.bot.send_message(
-            chat_id=OWNER_CHAT_ID,
-            text="📊 Kuzatuv ro'yxatidagi aktivlar bo'yicha texnik xulosalar quyida. Bu hisobot savdo tavsiyasi emas.",
-        )
-        for symbol in symbols[:10]:
-            try:
-                report, _ = await asyncio.to_thread(analyze, symbol, False)
-                await context.bot.send_message(chat_id=OWNER_CHAT_ID, text=report)
-            except (requests.RequestException, ValueError, KeyError, IndexError):
-                logger.exception("Daily report failed for %s", symbol)
-    except Exception:
-        logger.exception("Daily technical report delivery failed")
 
 class HealthHandler(BaseHTTPRequestHandler):
     def _send_health_response(self):
