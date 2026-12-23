@@ -69,7 +69,8 @@ def is_reviewed_pair(pair):
     value = str(pair or "").strip().upper()
     if not value.endswith("USDT") or len(value) <= 4:
         return False
-    return value[:-4] in reviewed_symbols()
+    # Spot juftligi formati to'g'ri bo'lsa, bot tahlil qiladi; Sharia tekshiruvini egasi o'zi bajaradi.
+    return bool(SYMBOL_RE.fullmatch(value[:-4]))
 
 
 def filter_pairs(pairs):
