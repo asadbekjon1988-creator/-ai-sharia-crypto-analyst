@@ -20,6 +20,8 @@ MAX_RETRY_WAIT = 60         # 429 da kutish chegarasi (sekund)
 _lock = threading.Lock()
 _cache = {}
 _market_cache = {}          # coin_id -> (monotonic time, row)
+_batch_failed_at = {}       # batch key -> monotonic time of last failure
+BATCH_BACKOFF = 900
 
 
 def _cached(key, ttl, fetch):
@@ -52,7 +54,13 @@ def _get(path, params=None):
     raise requests.RequestException("CoinGecko rate limit: retry failed")
 
 
+_coin_index_failed_at = [0.0]
+COIN_INDEX_BACKOFF = 3600
+
+
 def _coin_index():
+    if _coin_index_failed_at[0] > 0 and monotonic() - _coin_index_failed_at[0] < COIN_INDEX_BACKOFF:
+        raise requests.RequestException("CoinGecko coin list backoff")
     def fetch():
         rows = _get("/coins/list", {"include_platform": "false"})
         if not isinstance(rows, list):
@@ -66,7 +74,11 @@ def _coin_index():
             if symbol and coin_id:
                 index[symbol].append(str(coin_id))
         return dict(index)
-    return _cached("coin_index", 24 * 3600, fetch)
+    try:
+        return _cached("coin_index", 24 * 3600, fetch)
+    except (requests.RequestException, ValueError, TypeError):
+        _coin_index_failed_at[0] = monotonic()
+        raise
 
 
 def _market_rows(ids):
@@ -88,6 +100,17 @@ def _market_rows(ids):
 
     batches = [missing[i:i + BATCH_SIZE] for i in range(0, len(missing), BATCH_SIZE)]
     for n, batch in enumerate(batches):
+        batch_key = tuple(batch)
+        if monotonic() - _batch_failed_at.get(batch_key, -BATCH_BACKOFF) < BATCH_BACKOFF:
+            for cid in batch:
+                with _lock:
+                    old = _market_cache.get(cid)
+                if old:
+                    rows[cid] = old[1]
+                    stale.add(cid)
+                else:
+                    failed.add(cid)
+            continue
         try:
             data = _get("/coins/markets", {
                 "vs_currency": "usd",
@@ -107,6 +130,7 @@ def _market_rows(ids):
                         _market_cache[cid] = (monotonic(), row)
                         rows[cid] = row
         except (requests.RequestException, ValueError, TypeError):
+            _batch_failed_at[batch_key] = monotonic()
             logging.getLogger(__name__).warning("CoinGecko batch %d failed", n + 1)
             for cid in batch:
                 with _lock:
