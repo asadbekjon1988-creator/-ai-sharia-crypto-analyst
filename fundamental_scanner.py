@@ -242,14 +242,14 @@ def evaluate_candidate(item):
     if item.get("asset_type") == "tokenized_stock":
         return {"eligible_early": False, "eligible_confirmed": False, "eligible_gold": False,
                 "reason": "tokenlashtirilgan aksiya; kripto signalidan alohida"}
-    if item.get("asset_type") == "gold_backed_token":
-        return {"eligible_early": False, "eligible_confirmed": False, "eligible_gold": True,
-                "reason": "oltin bilan ta'minlangan token; alohida kuzatuv toifasi"}
     if item.get("stale"):
         age = item.get("updated_age_hours")
         age_text = f"{age:.1f} soat" if isinstance(age, (int, float)) else "noma'lum vaqt"
         return {"eligible_early": False, "eligible_confirmed": False, "eligible_gold": False,
                 "reason": f"fundamental ma'lumot eskirgan ({age_text})"}
+    if item.get("asset_type") == "gold_backed_token":
+        return {"eligible_early": False, "eligible_confirmed": False, "eligible_gold": True,
+                "reason": "oltin bilan ta'minlangan token; alohida kuzatuv toifasi"}
     reasons = []
     ratio = item.get("fdv_mc_ratio")
     circ = item.get("circulating_pct")
