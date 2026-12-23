@@ -75,9 +75,10 @@ def market_universe():
                 continue
             symbol = str(item.get("symbol", "")).upper()
             base = str(item.get("baseAsset", "")).upper()
-            if (item.get("status") != "TRADING" or item.get("quoteAsset") != "USDT"
-                    or item.get("isSpotTradingAllowed") is False
+            if (item.get("status") != "TRADING" or str(item.get("quoteAsset", "")).upper() != "USDT"
+                    or item.get("isSpotTradingAllowed") is not True
                     or not re.fullmatch(r"[A-Z0-9]{3,18}USDT", symbol)
+                    or symbol != base + "USDT"
                     or base in EXCLUDED_BASES
                     or base.endswith(LEVERAGED_ENDINGS)):
                 continue
