@@ -1475,11 +1475,15 @@ async def market_scan(context: ContextTypes.DEFAULT_TYPE):
     quality_excluded = []
     checked_early = []
     checked_confirmed = []
+    gold_tokens = []
     for item in original_candidates:
         base_symbol = item["symbol"].removesuffix("USDT")
         snapshot = fundamentals.get(base_symbol, {})
         gate = fundamental_scanner.evaluate_candidate(snapshot)
-        if gate["eligible_confirmed"] and item in fresh_confirmed:
+        if gate.get("eligible_gold"):
+            item["quality_note"] = gate["reason"]
+            gold_tokens.append(item)
+        elif gate["eligible_confirmed"] and item in fresh_confirmed:
             checked_confirmed.append(item)
         elif gate["eligible_early"]:
             item["quality_note"] = gate["reason"]
@@ -1490,7 +1494,7 @@ async def market_scan(context: ContextTypes.DEFAULT_TYPE):
     fresh_early = checked_early
 
 
-    if not fresh_early and not fresh_confirmed and not quality_excluded:
+    if not fresh_early and not fresh_confirmed and not quality_excluded and not gold_tokens:
         logger.info(
             "Binance full-market scan complete: eligible=%s scanned=%s failed=%s early=%s confirmed=%s; no new alerts",
             result.get("eligible"), result.get("scanned"), result.get("failed"),
@@ -1527,9 +1531,21 @@ async def market_scan(context: ContextTypes.DEFAULT_TYPE):
         if len(fresh_early) > 12:
             lines.append(f"• Yana {len(fresh_early) - 12} ta erta signal topildi.")
         lines.append("")
+    if gold_tokens:
+        lines.append("🟨 OLTIN BILAN TA'MINLANGAN TOKENLAR — ALOHIDA KUZATUV")
+        for item in gold_tokens[:8]:
+            lines.append(
+                f"• {item['symbol']} | {item['price']:,.8g} USD | "
+                f"15m: {item['score_15m']:+d} | 1h: {item['score_1h']:+d} | "
+                "oltin tokeni; oddiy kripto signali hisoblanmaydi"
+            )
+        if len(gold_tokens) > 8:
+            lines.append(f"• Yana {len(gold_tokens) - 8} ta oltin tokeni alohida kuzatuvda.")
+        lines.append("")
+
     fundamental_items = []
     seen_fundamental = set()
-    for item in fresh_confirmed + fresh_early:
+    for item in fresh_confirmed + fresh_early + gold_tokens:
         symbol = item["symbol"].removesuffix("USDT")
         if symbol not in seen_fundamental:
             seen_fundamental.add(symbol)
