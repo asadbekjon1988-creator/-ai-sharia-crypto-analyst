@@ -868,7 +868,7 @@ def validate_market_inputs(symbol, spot, spot_age, consensus_result):
             alignment = "Pasayish tomonga mos (kamida 3/4)"
         else:
             alignment = "Timeframe'lar o'zaro qarama-qarshi yoki yetarlicha mos emas"
-            issues.append(alignment)
+            warnings.append(alignment)
 
     return {
         "valid": not issues,
@@ -921,7 +921,7 @@ def analyze(symbol, include_extra=True):
     validation = validate_market_inputs(symbol, spot, age, consensus_result)
     consensus_text = format_consensus_report(symbol, consensus_result, market_type="spot")
     validation_text = (
-        "\n🛡 Ma'lumot tekshiruvi: " + ("O'TDI" if validation["valid"] else "O'TMADI — tahlil bekor qilinadi")
+        "\n🛡 Ma'lumot tekshiruvi: " + ("O'TDI" if validation["valid"] and "qarama-qarshi" not in validation["alignment"] else ("OGOHLANTIRISH — timeframe'lar bir-biriga mos emas" if validation["valid"] else "O'TMADI — tahlil bekor qilinadi"))
         + "\n• Timeframe mosligi: " + validation["alignment"]
         + ("\n• Tekshiruv izohi: " + "; ".join(i for i in validation["issues"] if i != validation["alignment"]) if any(i != validation["alignment"] for i in validation["issues"]) else "")
         + ("\n• Ogohlantirish: " + "; ".join(validation.get("warnings", [])) if validation.get("warnings") else "")
