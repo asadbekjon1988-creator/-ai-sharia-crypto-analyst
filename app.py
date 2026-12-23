@@ -9,6 +9,7 @@ import requests
 import market_scanner
 import fundamental_scanner
 import signal_tracker
+import sharia_filter
 import psycopg
 from telegram import Update, ReplyKeyboardMarkup
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
@@ -94,7 +95,7 @@ def load_seed_watchlist():
     try:
         data = json.loads(WATCHLIST_FILE.read_text(encoding="utf-8"))
         symbols = data.get("symbols", []) if isinstance(data, dict) else []
-        return sorted({item.upper() for item in symbols if isinstance(item, str) and item.upper() in COIN_IDS})
+        return sorted({item.upper() for item in symbols if isinstance(item, str) and item.upper() in COIN_IDS and sharia_filter.is_reviewed_pair(item.upper())})
     except (OSError, json.JSONDecodeError, TypeError) as exc:
         logger.error("Seed watchlist load failed: %s", exc)
         return []
@@ -118,9 +119,11 @@ def init_db():
 def get_watchlist():
     with db() as conn:
         rows = conn.execute("SELECT symbol FROM watchlist ORDER BY symbol").fetchall()
-    return [row[0] for row in rows]
+    return [row[0] for row in rows if sharia_filter.is_reviewed_pair(row[0])]
 
 def add_watchlist(symbol):
+    if not sharia_filter.is_reviewed_pair(symbol):
+        raise ValueError('Aktiv Sharia tekshiruvidan o‘tgan ro‘yxatda yo‘q')
     with db() as conn:
         conn.execute("INSERT INTO watchlist (symbol) VALUES (%s) ON CONFLICT DO NOTHING", (symbol,))
 
@@ -176,7 +179,7 @@ def load_allowlist():
         if not isinstance(data, dict): return {}
         symbols = data.get("symbols", [])
         if not isinstance(symbols, list): return {}
-        valid = {x.upper() for x in symbols if isinstance(x, str) and x.upper() in COIN_IDS}
+        valid = {x.upper() for x in symbols if isinstance(x, str) and x.upper() in COIN_IDS and sharia_filter.is_reviewed_pair(x.upper())}
         return {x: {"symbol": x} for x in valid}
     except (OSError, json.JSONDecodeError, TypeError) as exc:
         logger.error("Seed watchlist load failed: %s", exc)
@@ -876,9 +879,11 @@ def validate_market_inputs(symbol, spot, spot_age, consensus_result):
 
 def analyze(symbol, include_extra=True):
     symbol = symbol.upper()
+    if not sharia_filter.is_reviewed_pair(symbol):
+        return (f'{symbol}: shariat tekshiruvi tasdiqlanmagan yoki muddati tugagan. Tahlil bekor qilindi.'), None
     allowed = get_watchlist()
     if symbol not in allowed:
-        return (f'{symbol} ta’limiy kuzatuv ro‘yxatida yo‘q. Bu ro‘yxat shariatga muvofiqlikni tasdiqlamaydi.'), None
+        return (f'{symbol} kuzatuv ro‘yxatida yo‘q. Avval /add {symbol} buyrug‘idan foydalaning.'), None
     spot, updated, age = get_spot_price(symbol)
     if age > 15 * 60: raise ValueError(f'CoinGecko joriy narx ma’lumoti eskirgan: {age // 60} daqiqa')
     updated_text = datetime.fromtimestamp(updated, tz=timezone.utc).astimezone(TASHKENT).strftime('%Y-%m-%d %H:%M:%S')
@@ -1210,6 +1215,8 @@ async def add_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     symbol = context.args[0].upper()
     if symbol not in COIN_IDS:
         await update.message.reply_text("Qo'llab-quvvatlanadigan juftliklar: " + ", ".join(COIN_IDS)); return
+    if not sharia_filter.is_reviewed_pair(symbol):
+        await update.message.reply_text(f"{symbol} Sharia tekshiruvidan o'tgan ro'yxatda yo'q yoki tekshiruv muddati tugagan. Qo'shilmadi."); return
     if symbol in get_watchlist():
         await update.message.reply_text(f"{symbol} allaqachon ro'yxatda."); return
     add_watchlist(symbol)
@@ -1229,8 +1236,8 @@ async def alert_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if len(context.args) not in (2, 3):
         await update.message.reply_text("Foydalanish: /alert BTCUSDT 60000 [above|below]"); return
     symbol = context.args[0].upper()
-    if symbol not in COIN_IDS:
-        await update.message.reply_text("Bu juftlik qo'llab-quvvatlanmaydi."); return
+    if symbol not in COIN_IDS or not sharia_filter.is_reviewed_pair(symbol):
+        await update.message.reply_text("Bu juftlik qo'llab-quvvatlanmaydi yoki Sharia tekshiruvidan o'tmagan."); return
     try:
         target = float(context.args[1].replace(",", ""))
     except ValueError:
@@ -1292,8 +1299,8 @@ async def time_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def list_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     items = get_watchlist()
     await update.message.reply_text(
-        "Kuzatuv ro'yxati bo'sh." if not items
-        else "Ta'limiy kuzatuv juftliklari (shariat tasdig'i emas): " + ", ".join(items)
+        "Sharia tekshiruvidan o'tgan aktivlar asosidagi kuzatuv ro'yxati hozircha bo'sh." if not items
+        else "Sharia tekshiruvidan o'tgan kuzatuv juftliklari: " + ", ".join(items)
     )
 
 @owner_only
@@ -1372,24 +1379,19 @@ WHITELIST_FILE = Path(__file__).with_name("sharia_whitelist.json")
 
 @owner_only
 async def whitelist_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    try:
-        data = json.loads(WHITELIST_FILE.read_text(encoding="utf-8"))
-        assets = data.get("assets", []) if isinstance(data, dict) else []
-    except (OSError, json.JSONDecodeError):
-        await update.message.reply_text("Sharia ro'yxat fayli o'qilmadi."); return
-    reviewed = [a for a in assets if isinstance(a, dict) and a.get("reviewed") is True] if isinstance(assets, list) else []
-    if not reviewed:
+    assets = sharia_filter.load_reviewed_assets()
+    if not assets:
         await update.message.reply_text(
-            "Tasdiqlangan Sharia ro'yxati hozir bo'sh.\n"
-            "Eslatma: bot bu ro'yxatni hali tekshirmaydi, tahlil kuzatuv ro'yxatiga qarab ishlaydi."
+            "📜 Amaldagi Sharia tekshiruvidan o'tgan coinlar ro'yxati bo'sh.\n"
+            "Bot barcha coinlarni skanerdan chiqarib turibdi. Ro'yxatga faqat tekshiruv manbasi, tekshiruvchi, sana va amal qilish muddati ko'rsatilgan aktiv kiritiladi."
         ); return
-    lines = ["📜 Tasdiqlangan ro'yxat (ta'limiy hujjat, shariat hukmi emas):"]
-    for a in reviewed:
+    lines = ["📜 Amaldagi Sharia tekshiruvi qayd etilgan aktivlar:"]
+    for symbol, a in sorted(assets.items()):
         lines.append(
-            f"• {a.get('symbol', '?')} | sharh: {a.get('reviewer', '?')} | "
-            f"sana: {a.get('review_date', '?')} | manba: {a.get('source', '?')}"
+            f"• {symbol} | tekshiruvchi: {a['reviewer']} | sana: {a['review_date']} | "
+            f"amal qiladi: {a['valid_until']} | manba: {a['source']}"
         )
-    lines.append("Eslatma: bot bu ro'yxatni hali tekshirmaydi.")
+    lines.append("Eslatma: bot tekshiruvni mustaqil fatvo sifatida bermaydi; manba va qarorni foydalanuvchi mustaqil tekshiradi.")
     await update.message.reply_text("\n".join(lines))
 
 @owner_only
@@ -1458,9 +1460,13 @@ async def journal_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def market_scan(context: ContextTypes.DEFAULT_TYPE):
-    """Binance Spot bozorini keng skanerlaydi; erta va tasdiqlangan signallarni ajratadi."""
+    """Faqat Sharia tekshiruvidan o'tgan aktivlarni Binance Spot'da skanerlaydi."""
+    approved_pairs = sorted(sharia_filter.reviewed_pairs())
+    if not approved_pairs:
+        logger.info("Sharia-filtered market scan skipped: no currently approved assets")
+        return
     try:
-        result = await asyncio.to_thread(market_scanner.scan_market)
+        result = await asyncio.to_thread(market_scanner.scan_market, approved_pairs)
     except Exception:
         logger.exception("Binance full-market scan failed")
         return
@@ -1586,7 +1592,7 @@ async def market_scan(context: ContextTypes.DEFAULT_TYPE):
         lines.append("Fundamental ma'lumot — bozor statistikasi; loyiha sifati yoki shariat hukmi bo'yicha yakuniy xulosa emas.")
 
     lines.extend([
-        "Filtr: faol Binance USDT Spot juftliklari; stablecoin va leverage tokenlar chiqarilgan.",
+        "Filtr: faqat amaldagi Sharia tekshiruvi qayd etilgan Binance USDT Spot juftliklari; stablecoin va leverage tokenlar chiqarilgan.",
         "1-bosqich: 15m/1h momentum; 2-bosqich: 4 timeframe trend kelishuvi.",
         "3-bosqich: fundamental yangiligi, aktiv turi va tokenomics filtri; eskirgan/noaniq ma'lumot signal bo'limidan chiqariladi.",
         "4-bosqich: keyingi yopilgan shamda qayta kuzatish; signal avtomatik order emas.",
@@ -1614,8 +1620,10 @@ async def market_scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 def _check_persisted_early_candidate(candidate):
-    """Recheck a tracked early signal using only fully closed Binance Spot candles."""
+    """Recheck only currently approved assets using fully closed Binance Spot candles."""
     symbol = candidate["symbol"]
+    if not sharia_filter.is_reviewed_pair(symbol):
+        return None
     metrics = {
         interval: market_scanner._timeframe_metrics(symbol, interval)
         for interval in ("15m", "1h", "4h", "1d")
@@ -1781,8 +1789,13 @@ def build_daily_market_digest():
         prices = response.json()
         if not isinstance(prices, dict):
             raise ValueError("CoinGecko prices response is not an object")
-        for coin_id, label in (("bitcoin", "BTC"), ("ethereum", "ETH")):
-            item = prices.get(coin_id, {})
+        daily_pairs = [s for s in ("BTCUSDT", "ETHUSDT") if sharia_filter.is_reviewed_pair(s)]
+        if not daily_pairs:
+            lines.append("• BTC/ETH narxlari chiqarilmadi: amaldagi Sharia tekshiruvi ro'yxatida yo'q.")
+        for pair in daily_pairs:
+            label = pair.removesuffix("USDT")
+            coin_id = COIN_IDS.get(pair)
+            item = prices.get(coin_id, {}) if coin_id else {}
             if not isinstance(item, dict):
                 lines.append(f"• {label}: ma'lumot formati noto'g'ri")
                 continue
