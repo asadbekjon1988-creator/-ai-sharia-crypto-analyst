@@ -142,7 +142,10 @@ def add_alert(symbol, target, direction):
 def list_alerts():
     with db() as conn:
         rows = conn.execute("SELECT id, symbol, target, direction FROM alerts ORDER BY id").fetchall()
-    return [{"id": r[0], "symbol": r[1], "target": r[2], "direction": r[3]} for r in rows]
+    return [
+        {"id": r[0], "symbol": r[1], "target": r[2], "direction": r[3]}
+        for r in rows if sharia_filter.is_reviewed_pair(r[1])
+    ]
 
 def delete_alert(alert_id):
     with db() as conn:
@@ -209,6 +212,8 @@ def _fetch_spot(coin_id):
 
 def get_spot_price(symbol):
     symbol = symbol.upper()
+    if not sharia_filter.is_reviewed_pair(symbol):
+        raise ValueError("Aktiv amaldagi Sharia tekshiruvi ro'yxatida yo'q")
     coin_id = COIN_IDS.get(symbol)
     if not coin_id:
         raise ValueError("CoinGecko xaritasida aktiv topilmadi")
@@ -1608,8 +1613,14 @@ async def market_scan(context: ContextTypes.DEFAULT_TYPE):
 
 @owner_only
 async def market_scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not sharia_filter.reviewed_pairs():
+        await update.message.reply_text(
+            "Sharia tekshiruvidan o'tgan coinlar ro'yxati bo'sh. /whitelist orqali holatni ko'ring. "
+            "Ro'yxat to'ldirilmaguncha bozor skaneri ishlamaydi."
+        )
+        return
     await update.message.reply_text(
-        "⏳ Binance Spot bozorining barcha mos USDT juftliklari skanerlanmoqda. "
+        "⏳ Faqat Sharia tekshiruvidan o'tgan Binance Spot USDT juftliklari skanerlanmoqda. "
         "Hajm filtri va sham ma'lumotlari tekshiriladi; biroz vaqt olishi mumkin."
     )
     await market_scan(context)
@@ -1927,6 +1938,9 @@ async def backtest_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             "Format: /backtest SYMBOL BAR DAYS\nBAR: 15m, 1H, 4H, 1D | DAYS: 1–365\nMasalan: /backtest BTCUSDT 4H 30"
         )
+        return
+    if not sharia_filter.is_reviewed_pair(symbol):
+        await update.message.reply_text(f"{symbol}: amaldagi Sharia tekshiruvi ro'yxatida yo'q. Backtest bajarilmadi.")
         return
     await update.message.reply_text("⏳ Tarixiy backtest hisoblanmoqda...")
     try:
