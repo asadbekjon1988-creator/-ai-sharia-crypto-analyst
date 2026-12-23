@@ -397,8 +397,7 @@ def get_binance_klines(symbol, interval, limit=120):
             open_ms, close_ms = int(row[0]), int(row[6])
             # Binance closeTime inclusive bo'ladi: openTime + interval - 1 ms.
             # Exchange qaytargan yopilish vaqti kutilgan chegaraga mos bo'lmasa,
-            # shamni qabul qilmaymiz; hali yopilmagan sham ham chiqarib tashlanadi.
-            expected_close_ms = open_ms + widths[interval] - 1
+            # shamni qabul qilmaymiz; hali yopilmagan sham ham chiqarib tashlanadi.            expected_close_ms = open_ms + widths[interval] - 1
             if close_ms != expected_close_ms or close_ms >= now_ms:                continue
             o, high, low, close, quote_volume = map(float, (row[1], row[2], row[3], row[4], row[7]))
         except (TypeError, ValueError, IndexError):
@@ -797,8 +796,7 @@ def validate_market_inputs(symbol, spot, spot_age, consensus_result):
     warnings = []
     discrepancies = {}
     binance_price = None
-    okx_price = None
-    coinbase_price = None
+    okx_price = None    coinbase_price = None
     if spot_age is None or spot_age > 15 * 60:
         issues.append("CoinGecko joriy narxi eskirgan")
     # Binance Spot is the primary candle source and a mandatory live-price cross-check.
@@ -1197,8 +1195,7 @@ async def add_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     symbol = context.args[0].upper()
     if symbol not in COIN_IDS:
         await update.message.reply_text("Qo'llab-quvvatlanadigan juftliklar: " + ", ".join(COIN_IDS)); return
-    if symbol in get_watchlist():
-        await update.message.reply_text(f"{symbol} allaqachon ro'yxatda."); return
+    if symbol in get_watchlist():        await update.message.reply_text(f"{symbol} allaqachon ro'yxatda."); return
     add_watchlist(symbol)
     await update.message.reply_text(f"{symbol} PostgreSQL ro'yxatiga qo'shildi.")
 @owner_only
@@ -1467,8 +1464,30 @@ async def market_scan(context: ContextTypes.DEFAULT_TYPE):
             fresh_early.append(item)
 
     # Fundamental snapshot faqat yangi signal chiqqan coinlar uchun olinadi.
-    fundamental_symbols = [item["symbol"] for item in (fresh_confirmed + fresh_early)]
+    original_candidates = list(fresh_confirmed) + list(fresh_early)
+    fundamental_symbols = [item["symbol"] for item in original_candidates]
     fundamentals = await asyncio.to_thread(fundamental_scanner.analyze_symbols, fundamental_symbols) if fundamental_symbols else {}
+
+    # 3-bosqich: fundamental yangiligi, aktiv turi va tokenomics xavflari.
+    quality_excluded = []
+    quality_notes = {}
+    checked_early = []
+    checked_confirmed = []
+    for item in original_candidates:
+        base_symbol = item["symbol"].removesuffix("USDT")
+        snapshot = fundamentals.get(base_symbol, {})
+        gate = fundamental_scanner.evaluate_candidate(snapshot)
+        if gate["eligible_confirmed"] and item in fresh_confirmed:
+            checked_confirmed.append(item)
+        elif gate["eligible_early"]:
+            item["quality_note"] = gate["reason"]
+            quality_notes[item["symbol"]] = gate["reason"]
+            checked_early.append(item)
+        else:
+            quality_excluded.append((item["symbol"], gate["reason"]))
+    fresh_confirmed = checked_confirmed
+    fresh_early = checked_early
+
 
     if not fresh_early and not fresh_confirmed:
         logger.info(
@@ -1502,6 +1521,7 @@ async def market_scan(context: ContextTypes.DEFAULT_TYPE):
             lines.append(
                 f"• {item['symbol']} | {item['price']:,.8g} USD | "
                 f"15m: {item['score_15m']:+d} | 1h: {item['score_1h']:+d}"
+                + (f" | fundamental: {item['quality_note']}" if item.get("quality_note") else "")
             )
         if len(fresh_early) > 12:
             lines.append(f"• Yana {len(fresh_early) - 12} ta erta signal topildi.")
@@ -1513,6 +1533,13 @@ async def market_scan(context: ContextTypes.DEFAULT_TYPE):
         if symbol not in seen_fundamental:
             seen_fundamental.add(symbol)
             fundamental_items.append((item["symbol"], fundamentals.get(symbol, {})))
+    if quality_excluded:
+        lines.append("⛔ FUNDAMENTAL FILTRDAN O'TMAGAN — signal bo'limiga kiritilmadi")
+        for symbol, reason in quality_excluded[:8]:
+            lines.append(f"• {symbol}: {reason}")
+        if len(quality_excluded) > 8:
+            lines.append(f"• Yana {len(quality_excluded) - 8} ta aktiv filtrdan o'tmadi.")
+        lines.append("")
     if fundamental_items:
         lines.append("📚 FUNDAMENTAL TEKSHIRUV (CoinGecko)")
         for symbol, snapshot in fundamental_items[:8]:
@@ -1523,7 +1550,9 @@ async def market_scan(context: ContextTypes.DEFAULT_TYPE):
 
     lines.extend([
         "Filtr: faol Binance USDT Spot juftliklari; stablecoin va leverage tokenlar chiqarilgan.",
-        "Erta signal 15m/1h momentumini, tasdiqlangan signal esa 4 timeframe kelishuvini bildiradi.",
+        "1-bosqich: 15m/1h momentum; 2-bosqich: 4 timeframe trend kelishuvi.",
+        "3-bosqich: fundamental yangiligi, aktiv turi va tokenomics filtri; eskirgan/noaniq ma'lumot signal bo'limidan chiqariladi.",
+        "4-bosqich: keyingi yopilgan shamda qayta kuzatish; signal avtomatik order emas.",
         "Bu avtomatik savdo emas, order/entry/stop ko'rsatmasi emas va foyda kafolati bermaydi.",
         "Shariatga muvofiqlik mustaqil tekshiriladi."
     ])
@@ -1797,8 +1826,7 @@ def main():
     init_db()
     token = os.getenv("BOT_TOKEN")
     if not token: raise RuntimeError("BOT_TOKEN environment variable is required")
-    app = Application.builder().token(token).build()
-    app.add_error_handler(error_handler)
+    app = Application.builder().token(token).build()    app.add_error_handler(error_handler)
     for command, handler in [
         ("start", start), ("help", help_command), ("list", list_command), ("check", check_command),
         ("scan", scan_command), ("marketscan", market_scan_command), ("learn", learn_command),
