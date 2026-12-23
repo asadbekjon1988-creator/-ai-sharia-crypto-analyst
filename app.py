@@ -1827,7 +1827,8 @@ def main():
     init_db()
     token = os.getenv("BOT_TOKEN")
     if not token: raise RuntimeError("BOT_TOKEN environment variable is required")
-    app = Application.builder().token(token).build()    app.add_error_handler(error_handler)
+    app = Application.builder().token(token).build()
+    app.add_error_handler(error_handler)
     for command, handler in [
         ("start", start), ("help", help_command), ("list", list_command), ("check", check_command),
         ("scan", scan_command), ("marketscan", market_scan_command), ("learn", learn_command),
