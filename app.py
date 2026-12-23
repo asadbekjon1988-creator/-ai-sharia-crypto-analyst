@@ -1489,7 +1489,7 @@ async def market_scan(context: ContextTypes.DEFAULT_TYPE):
     fresh_early = checked_early
 
 
-    if not fresh_early and not fresh_confirmed:
+    if not fresh_early and not fresh_confirmed and not quality_excluded:
         logger.info(
             "Binance full-market scan complete: eligible=%s scanned=%s failed=%s early=%s confirmed=%s; no new alerts",
             result.get("eligible"), result.get("scanned"), result.get("failed"),
