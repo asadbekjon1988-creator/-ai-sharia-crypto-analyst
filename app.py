@@ -1412,27 +1412,15 @@ async def market_scan(context: ContextTypes.DEFAULT_TYPE):
 
     # Fundamental snapshot faqat yangi signal chiqqan coinlar uchun olinadi.
     original_candidates = list(fresh_confirmed) + list(fresh_early)
-    fundamental_symbols = [item["symbol"] for item in original_candidates]
-    fundamentals = await asyncio.to_thread(fundamental_scanner.analyze_symbols, fundamental_symbols) if fundamental_symbols else {}
+    fundamentals = {}
 
     # 3-bosqich: fundamental yangiligi, aktiv turi va tokenomics xavflari.
     quality_excluded = []
     checked_early = []
     checked_confirmed = []
     gold_tokens = []
-    for item in original_candidates:
-        base_symbol = item["symbol"].removesuffix("USDT")
-        snapshot = fundamentals.get(base_symbol, {})
-        gate = fundamental_scanner.evaluate_candidate(snapshot)
-        if gate.get("eligible_gold"):
-            continue
-        elif gate["eligible_confirmed"] and item in fresh_confirmed:
-            checked_confirmed.append(item)
-        elif gate["eligible_early"]:
-            item["quality_note"] = gate["reason"]
-            checked_early.append(item)
-        else:
-            quality_excluded.append((item["symbol"], gate["reason"]))
+    checked_confirmed = list(fresh_confirmed)
+    checked_early = list(fresh_early)
     fresh_confirmed = checked_confirmed
     fresh_early = checked_early
 
@@ -1500,7 +1488,7 @@ async def market_scan(context: ContextTypes.DEFAULT_TYPE):
         if symbol not in seen_fundamental:
             seen_fundamental.add(symbol)
             fundamental_items.append((item["symbol"], fundamentals.get(symbol, {})))
-    if fundamental_items:
+    if False:  # fundamental filtr o'chirilgan
         lines.append("📚 FUNDAMENTAL TEKSHIRUV (CoinGecko)")
         for symbol, snapshot in fundamental_items[:3]:
             lines.append(fundamental_scanner.format_snapshot(symbol, snapshot))
@@ -1581,12 +1569,9 @@ def _check_persisted_early_candidate(candidate):
             "consensus": weighted, "price": sm["close"],
         }
 
-    base_symbol = symbol.removesuffix("USDT")
-    snapshot = fundamental_scanner.analyze_symbols([symbol]).get(base_symbol, {})
-    gate = fundamental_scanner.evaluate_candidate(snapshot)
     return {
-        "symbol": symbol, "technical_confirmed": bool(gate.get("eligible_confirmed")),
-        "fundamental_reason": gate.get("reason"),
+        "symbol": symbol, "technical_confirmed": True,
+        "fundamental_reason": None,
         "score_15m": short["score"], "score_1h": hourly["score"],
         "score_4h": four_hour["score"], "score_1d": daily["score"],
         "consensus": weighted, "price": sm["close"],
@@ -1621,7 +1606,7 @@ async def monitor_early_signals(context: ContextTypes.DEFAULT_TYPE):
                 f"{checked['score_15m']:+d} / {checked['score_1h']:+d} / "
                 f"{checked['score_4h']:+d} / {checked['score_1d']:+d}\n"
                 f"• Vaznli kelishuv: {checked['consensus']:+d}\n"
-                "• Fundamental filtr: tasdiqdan o'tdi\n"
+                "• Fundamental filtr: o'chirilgan\n"
                 "• Tasdiq faqat yangi yopilgan shamlar asosida olindi.\n\n"
                 "Bu avtomatik order yoki xarid ko'rsatmasi emas; entry/stop/foyda kafolati yo'q. "
                 "Sharia tekshiruvi: bot tomonidan tasdiqlanmagan, o'zingiz tekshiring."
