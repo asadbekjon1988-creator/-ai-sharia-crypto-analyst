@@ -1389,13 +1389,9 @@ async def send_long(bot, text, limit=3900):
 
 
 async def market_scan(context: ContextTypes.DEFAULT_TYPE):
-    """Faqat Sharia tekshiruvidan o'tgan aktivlarni Binance Spot'da skanerlaydi."""
-    approved_pairs = sorted(sharia_filter.reviewed_pairs())
-    if not approved_pairs:
-        logger.info("Sharia-filtered market scan skipped: no currently approved assets")
-        return
+    """Binance Spot'ning butun USDT bozorini skanerlaydi (Sharia filtri o'chirilgan)."""
     try:
-        result = await asyncio.to_thread(market_scanner.scan_market, approved_pairs)
+        result = await asyncio.to_thread(market_scanner.scan_market)
     except Exception:
         logger.exception("Binance full-market scan failed")
         return
@@ -1547,10 +1543,8 @@ async def market_scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 def _check_persisted_early_candidate(candidate):
-    """Recheck only currently approved assets using fully closed Binance Spot candles."""
+    """Recheck a persisted early candidate using fully closed Binance Spot candles."""
     symbol = candidate["symbol"]
-    if not sharia_filter.is_reviewed_pair(symbol):
-        return None
     metrics = {
         interval: market_scanner._timeframe_metrics(symbol, interval)
         for interval in ("15m", "1h", "4h", "1d")
